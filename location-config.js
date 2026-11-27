@@ -17,6 +17,13 @@ window.LOCATION_CONFIG = {
 
 liveCatalogUrl: "https://brinzauls.wi-251124.workers.dev",
 
+  /*
+    Files and folders starting with "p_" are protected. Password for now:
+    "brinzauls". New password: F12 → Console → AccessGate.hash("new")
+  */
+  accessPasswordHash:
+    "2a6c49e6ad8766527d162b795cb6b0f6a3096c54019b64581fcb4e2c24f54d64",
+
   brandSubtitle: `
   copc viewer & point cloud model interface | for collecting, storing and
   visualizing spatial recordings and spatial visions of Brienz/Brinzauls

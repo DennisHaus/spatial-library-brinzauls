@@ -914,7 +914,9 @@ function fetchCatalogEntries(
         entries,
         ""
       ).filter(function (scan) {
-        return !isInHiddenFolder(scan);
+        /* Protected files (p_) stay out until the password is entered */
+        return !isInHiddenFolder(scan) &&
+          (!window.AccessGate || window.AccessGate.allows(scan));
       });
     });
 }
@@ -954,10 +956,27 @@ function comparableWord(
     .toLowerCase();
 }
 
+/* "p_" marks protected files and folders; it is not shown */
+function stripProtectedMarker(
+  value
+) {
+  value =
+    String(value || "");
+
+  if (
+    window.AccessGate &&
+    window.AccessGate.hasMarker(value)
+  ) {
+    return window.AccessGate.stripMarker(value) || value;
+  }
+
+  return value;
+}
+
 function displayFolderName(
   folderName
 ) {
-  return stripLeadingDigit(folderName) ||
+  return stripLeadingDigit(stripProtectedMarker(folderName)) ||
     String(folderName || "");
 }
 
@@ -969,6 +988,15 @@ function displayScanName(
       (scan && (scan.name || scan.filename)) || ""
     );
 
+  /* The catalog turns "p_Plan.png" into "P Plan" */
+  if (
+    window.AccessGate &&
+    window.AccessGate.hasMarker(scan && scan.filename)
+  ) {
+    original =
+      window.AccessGate.stripMarker(original) || original;
+  }
+
   var base =
     stripLeadingDigit(original);
 
@@ -978,7 +1006,7 @@ function displayScanName(
   String((scan && scan.folderPath) || "")
     .split("/")
     .forEach(function (part) {
-      stripLeadingDigit(part)
+      stripLeadingDigit(stripProtectedMarker(part))
         .split(NAME_SEPARATORS)
         .forEach(function (word) {
           /* Numbers in folder names never remove numbers (years) */
