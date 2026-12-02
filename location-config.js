@@ -33,7 +33,15 @@ liveCatalogUrl: "https://brinzauls.wi-251124.workers.dev",
     data: "p_Parzellen/261130_VOSER_BRIENZ_Parameter.xlsx",
     offset: [2765000, 1171000],
     cadastre: "GR0000003542",
-    sheet: "Parzellenerfassung"
+    sheet: "Parzellenerfassung",
+
+    /*
+      Shift of the parcel outlines per scan (in metres), because the
+      village slides. Align in the viewer (Parcel Analysis → Align),
+      then "Copy settings" and paste the result here.
+    */
+    shifts: {
+    }
   },
 
   brandSubtitle: `

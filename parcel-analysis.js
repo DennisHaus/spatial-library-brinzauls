@@ -12,13 +12,20 @@
   - The outlines are draped on the terrain model (swissALTI3D).
   - The Excel sheet is read in the browser; every column with a heading
     is shown, grouped by the section headings above it.
+  - "Align" in the parcel panel moves the outlines onto the model: click
+    a corner of an outline, then the same corner in the model. The
+    village slides, so every scan has its own shift.
+  - "Hide points" in a pinned window hides all points inside that parcel.
 
   Settings in location-config.js:
     parcelAnalysis: {
       data: "p_Parzellen/Parameter.xlsx",  // in the bucket (rawBaseUrl) or a full URL
       offset: [2765000, 1171000],          // LV95 = local coordinates + offset
       cadastre: "GR0000003542",            // optional: only this survey area
-      sheet: "Parzellenerfassung"          // optional: sheet name
+      sheet: "Parzellenerfassung",         // optional: sheet name
+      shifts: {                            // optional: per scan, from "Copy settings"
+        "2025 Brinzauls.copc.laz": [1.20, -3.40]
+      }
     }
 
   If the data path contains a folder or file starting with "p_", the
@@ -48,7 +55,14 @@
   var overlay = null;
   var pathAll = null;
   var pathHover = null;
+  var pathHidden = null;
+  var markCorner = null;
+  var panel = null;
   var tooltip = null;
+  var tooltipRecord = null;
+
+  var aligning = false;
+  var alignCorner = null;
 
   var hoverParcel = null;
   var pinned = false;
@@ -90,7 +104,29 @@
     "  width: 22px; height: 22px; min-height: 0; padding: 0; border: 0; color: #dddddd;",
     "  background: none; font-size: 16px; line-height: 1; cursor: pointer; }",
     ".parcel-tooltip.is-pinned .pt-close { display: block; }",
-    ".parcel-tooltip.is-pinned .pt-hint { display: none; }"
+    ".parcel-tooltip.is-pinned .pt-hint { display: none; }",
+    ".parcel-tooltip .pt-actions { display: none; margin: 0 0 6px; }",
+    ".parcel-tooltip.is-pinned .pt-actions { display: block; }",
+    ".parcel-tooltip .pt-hide, .parcel-panel button { min-height: 0; padding: 4px 9px; border: 1px solid #555555;",
+    "  border-radius: 0; color: #dddddd; background: #111111; font: inherit; font-size: 10px;",
+    "  letter-spacing: 0.06em; text-transform: uppercase; cursor: pointer; }",
+    ".parcel-tooltip .pt-hide:hover, .parcel-panel button:hover { color: #ffffff; border-color: #aaaaaa; }",
+    ".parcel-tooltip .pt-hide[aria-pressed='true'], .parcel-panel .pp-align[aria-pressed='true'] {",
+    "  color: #000000; background: #ffd666; border-color: #ffd666; }",
+    ".parcel-overlay .parcel-hidden { stroke: rgba(255, 214, 102, 0.9); stroke-width: 1.6; stroke-dasharray: 5 4; }",
+    ".parcel-overlay .parcel-corner { fill: none; stroke: #ffffff; stroke-width: 2;",
+    "  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.9)); }",
+    ".parcel-panel { position: absolute; left: 12px; bottom: 72px; z-index: 6; width: 250px; max-width: calc(100% - 24px);",
+    "  padding: 9px 10px 10px; box-sizing: border-box; border: 1px solid #3a3a3a;",
+    "  background: rgba(0, 0, 0, 0.82); color: #dddddd; font-size: 11px; line-height: 1.4; }",
+    ".parcel-panel[hidden] { display: none; }",
+    ".parcel-panel .pp-title { color: #ffd666; font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase;",
+    "  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }",
+    ".parcel-panel .pp-shift { margin: 3px 0 7px; color: #ffffff; font-variant-numeric: tabular-nums; }",
+    ".parcel-panel .pp-row { display: flex; gap: 5px; flex-wrap: wrap; }",
+    ".parcel-panel .pp-hint { margin: 7px 0 0; color: #bbbbbb; }",
+    ".parcel-panel .pp-hint[hidden], .parcel-panel .pp-hidden[hidden] { display: none; }",
+    ".parcel-panel .pp-hidden { margin-top: 7px; color: #bbbbbb; }"
   ].join("\n");
 
 
@@ -110,7 +146,8 @@
       offsetE: Number(config.offset[0]) || 0,
       offsetN: Number(config.offset[1]) || 0,
       cadastre: config.cadastre ? String(config.cadastre) : null,
-      sheet: config.sheet ? String(config.sheet) : null
+      sheet: config.sheet ? String(config.sheet) : null,
+      shifts: config.shifts && typeof config.shifts === "object" ? config.shifts : {}
     };
   }
 
@@ -556,6 +593,31 @@
     return box;
   }
 
+  /* Parcel corners with terrain height, for aligning */
+  function computeCorners(parcel) {
+    var samples = [].concat.apply([], parcel.outline);
+    parcel.corners = [];
+
+    parcel.polygons.forEach(function (rings) {
+      rings[0].forEach(function (point) {
+        var z = null;
+        var best = Infinity;
+
+        samples.forEach(function (sample) {
+          var distance = Math.hypot(sample[0] - point[0], sample[1] - point[1]);
+          if (distance < best) {
+            best = distance;
+            z = sample[2];
+          }
+        });
+
+        if (z !== null) {
+          parcel.corners.push([point[0], point[1], z]);
+        }
+      });
+    });
+  }
+
   function loadAll() {
     if (loading) {
       return loading;
@@ -601,7 +663,9 @@
           });
         });
 
-        return runLimited(tasks, 6);
+        return runLimited(tasks, 6).then(function () {
+          parcels.forEach(computeCorners);
+        });
       });
     }).then(function () {
       var found = {};
@@ -639,6 +703,144 @@
 
 
   /* ------------------------------------------------------------------------ */
+  /* ALIGNMENT PER SCAN                                                       */
+  /* ------------------------------------------------------------------------ */
+
+  /*
+    The village slides, so each scan sits a little differently on the
+    official parcel boundaries. Every scan therefore has its own shift
+    (in metres): model = parcel outline + shift.
+  */
+  var SHIFT_STORE = "parcelShifts:" + window.location.pathname;
+
+  function scanKey(scan) {
+    return scan ? String(scan.filename || scan.name || scan.id || "") : "";
+  }
+
+  /*
+    The scan the outlines belong to: the active scan if it is visible,
+    otherwise the first visible scan (e.g. after switching the timeline).
+  */
+  function activeScan() {
+    if (!window.state) {
+      return null;
+    }
+
+    var current = state.activeScan || null;
+    var clouds = state.loadedClouds;
+
+    if (!clouds || !clouds.size) {
+      return current;
+    }
+
+    var currentCloud = current && clouds.get(current.id);
+
+    if (currentCloud && currentCloud.visible !== false) {
+      return current;
+    }
+
+    var visibleId = null;
+    clouds.forEach(function (cloud, id) {
+      if (visibleId === null && cloud.visible !== false) {
+        visibleId = id;
+      }
+    });
+
+    if (visibleId === null) {
+      return current;
+    }
+
+    return (state.catalog || []).find(function (scan) {
+      return scan.id === visibleId;
+    }) || current;
+  }
+
+  function readLocalShifts() {
+    try {
+      return JSON.parse(window.localStorage.getItem(SHIFT_STORE) || "{}") || {};
+    } catch (error) {
+      return {};
+    }
+  }
+
+  function writeLocalShifts(shifts) {
+    try {
+      window.localStorage.setItem(SHIFT_STORE, JSON.stringify(shifts));
+    } catch (error) {
+      /* storage unavailable: the shift lasts until reload */
+    }
+  }
+
+  var localShifts = readLocalShifts();
+
+  function getShift() {
+    var key = scanKey(activeScan());
+    var value = localShifts[key] || settings.shifts[key] || [0, 0];
+
+    return [Number(value[0]) || 0, Number(value[1]) || 0];
+  }
+
+  function setShift(dx, dy) {
+    var key = scanKey(activeScan());
+
+    if (!key) {
+      status("Parcel Analysis: open a scan first, then align", "error");
+      return;
+    }
+
+    localShifts[key] = [Math.round(dx * 100) / 100, Math.round(dy * 100) / 100];
+    writeLocalShifts(localShifts);
+    updatePanel();
+  }
+
+  function resetShift() {
+    var key = scanKey(activeScan());
+    delete localShifts[key];
+    writeLocalShifts(localShifts);
+    updatePanel();
+  }
+
+  /* Settings line for location-config.js, with every scan's shift */
+  function shiftsSnippet() {
+    var merged = {};
+
+    Object.keys(settings.shifts).forEach(function (key) {
+      merged[key] = settings.shifts[key];
+    });
+    Object.keys(localShifts).forEach(function (key) {
+      merged[key] = localShifts[key];
+    });
+
+    var lines = Object.keys(merged).sort().map(function (key) {
+      var v = merged[key];
+      return "      " + JSON.stringify(key) + ": [" +
+        Number(v[0]).toFixed(2) + ", " + Number(v[1]).toFixed(2) + "]";
+    });
+
+    return "    shifts: {\n" + lines.join(",\n") + "\n    },";
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text);
+    }
+
+    var area = document.createElement("textarea");
+    area.value = text;
+    document.body.appendChild(area);
+    area.select();
+
+    try {
+      document.execCommand("copy");
+    } finally {
+      area.remove();
+    }
+
+    return Promise.resolve();
+  }
+
+
+  /* ------------------------------------------------------------------------ */
   /* HOVER                                                                    */
   /* ------------------------------------------------------------------------ */
 
@@ -657,7 +859,12 @@
     return inside;
   }
 
+  /* x, y in model coordinates; the shift is taken off first */
   function parcelAt(x, y) {
+    var shift = getShift();
+    x -= shift[0];
+    y -= shift[1];
+
     for (var p = 0; p < parcels.length; p++) {
       var parcel = parcels[p];
       var box = parcel.bbox;
@@ -686,7 +893,7 @@
     return window.viewer && viewer.renderer ? viewer.renderer.domElement : null;
   }
 
-  function pickParcel(clientX, clientY) {
+  function pickModelPoint(clientX, clientY) {
     var canvas = getCanvas();
 
     if (!canvas || typeof window.pickPointAt !== "function") {
@@ -694,8 +901,11 @@
     }
 
     var rect = canvas.getBoundingClientRect();
-    var point = window.pickPointAt(clientX - rect.left, clientY - rect.top);
+    return window.pickPointAt(clientX - rect.left, clientY - rect.top);
+  }
 
+  function pickParcel(clientX, clientY) {
+    var point = pickModelPoint(clientX, clientY);
     return point ? parcelAt(point.x, point.y) : null;
   }
 
@@ -706,8 +916,27 @@
       .replace(/>/g, "&gt;");
   }
 
+  /* All parcels of the same sheet row ("Parz. 2166/2170") */
+  function parcelsOfRecord(record) {
+    return parcels.filter(function (parcel) {
+      return parcel.record === record;
+    });
+  }
+
+  function parcelId(parcel) {
+    return parcel.egrid || parcel.number;
+  }
+
+  function isRecordHidden(record) {
+    var list = parcelsOfRecord(record);
+    return list.length > 0 && list.every(function (parcel) {
+      return hiddenParcels.has(parcelId(parcel));
+    });
+  }
+
   function renderTooltip(parcel) {
     var record = parcel.record;
+    tooltipRecord = record;
 
     var subtitle = "";
     record.fields.some(function (field) {
@@ -722,7 +951,8 @@
       '<button type="button" class="pt-close" aria-label="Close">&times;</button>' +
       "<h3>" + escapeText(record.title) + "</h3>" +
       (subtitle ? '<p class="pt-sub">' + escapeText(subtitle) + "</p>" : "") +
-      '<div class="pt-hint">Click to pin and see all details</div>';
+      '<div class="pt-hint">Click to pin and see all details</div>' +
+      '<div class="pt-actions"><button type="button" class="pt-hide"></button></div>';
 
     var group = null;
     var open = false;
@@ -755,6 +985,25 @@
       event.stopPropagation();
       unpin();
     });
+
+    tooltip.querySelector(".pt-hide").addEventListener("click", function (event) {
+      event.stopPropagation();
+      toggleRecordHidden(record);
+    });
+
+    updateHideButton();
+  }
+
+  function updateHideButton() {
+    var hideButton = tooltip && tooltip.querySelector(".pt-hide");
+
+    if (!hideButton || !tooltipRecord) {
+      return;
+    }
+
+    var hidden = isRecordHidden(tooltipRecord);
+    hideButton.textContent = hidden ? "Show points" : "Hide points";
+    hideButton.setAttribute("aria-pressed", String(hidden));
   }
 
   function placeTooltip(clientX, clientY) {
@@ -803,15 +1052,17 @@
 
   function unpin() {
     pinned = false;
-    tooltip.classList.remove("is-pinned");
-    tooltip.hidden = true;
+    if (tooltip) {
+      tooltip.classList.remove("is-pinned");
+      tooltip.hidden = true;
+    }
     hoverParcel = null;
   }
 
   function runPick() {
     pickScheduled = false;
 
-    if (!active || pinned || !lastMove || !parcels.length) {
+    if (!active || pinned || aligning || !lastMove || !parcels.length) {
       return;
     }
 
@@ -847,7 +1098,7 @@
       : null;
   }
 
-  /* A click (not a drag) pins the window, or closes a pinned one */
+  /* A click (not a drag) pins the window, closes it, or aligns */
   function onPointerUp(event) {
     if (!active || !downInfo) {
       return;
@@ -858,6 +1109,11 @@
     downInfo = null;
 
     if (moved > 6 || !quick) {
+      return;
+    }
+
+    if (aligning) {
+      alignClick(event.clientX, event.clientY);
       return;
     }
 
@@ -884,6 +1140,469 @@
 
 
   /* ------------------------------------------------------------------------ */
+  /* ALIGN MODE                                                               */
+  /* ------------------------------------------------------------------------ */
+
+  /*
+    1. Click a corner of a yellow outline.
+    2. Click the same corner in the model (wall corner, fence post…).
+    The outlines move by the difference. Arrow keys fine-tune: 10 cm,
+    with Shift 1 m.
+  */
+  function cornerNear(clientX, clientY) {
+    var canvas = getCanvas();
+    var rect = canvas.getBoundingClientRect();
+    var shift = getShift();
+    var best = null;
+    var bestDistance = 18;
+
+    parcels.forEach(function (parcel) {
+      parcel.corners.forEach(function (corner) {
+        var screen = project([corner[0] + shift[0], corner[1] + shift[1], corner[2]]);
+
+        if (!screen) {
+          return;
+        }
+
+        var distance = Math.hypot(screen.x + rect.left - clientX, screen.y + rect.top - clientY);
+
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          best = corner;
+        }
+      });
+    });
+
+    return best;
+  }
+
+  function alignClick(clientX, clientY) {
+    if (!alignCorner) {
+      var corner = cornerNear(clientX, clientY);
+
+      if (!corner) {
+        status("Align: click closer to a corner of a yellow outline", "error");
+        return;
+      }
+
+      alignCorner = corner;
+      updatePanel();
+      status("Align: now click the same corner in the model");
+      return;
+    }
+
+    var point = pickModelPoint(clientX, clientY);
+
+    if (!point) {
+      status("Align: no point found there, click directly on the model", "error");
+      return;
+    }
+
+    /* New shift: the corner (without shift) lands on the clicked point */
+    setShift(point.x - alignCorner[0], point.y - alignCorner[1]);
+    alignCorner = null;
+    updatePanel();
+
+    var shift = getShift();
+    status(
+      "Align: outlines moved (x " + shift[0].toFixed(2) + " m, y " + shift[1].toFixed(2) +
+      " m). Click another pair to refine, or arrow keys for 10 cm steps"
+    );
+  }
+
+  function onAlignKey(event) {
+    if (!active || !aligning) {
+      return;
+    }
+
+    var target = event.target;
+    if (target && /^(input|textarea|select)$/i.test(target.tagName)) {
+      return;
+    }
+
+    var step = event.shiftKey ? 1 : 0.1;
+    var dx = 0, dy = 0;
+
+    if (event.key === "ArrowLeft") dx = -step;
+    else if (event.key === "ArrowRight") dx = step;
+    else if (event.key === "ArrowUp") dy = step;
+    else if (event.key === "ArrowDown") dy = -step;
+    else if (event.key === "Escape") {
+      setAligning(false);
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    } else {
+      return;
+    }
+
+    /* Arrow keys move the camera otherwise */
+    event.preventDefault();
+    event.stopImmediatePropagation();
+
+    var shift = getShift();
+    setShift(shift[0] + dx, shift[1] + dy);
+  }
+
+  function setAligning(value) {
+    aligning = Boolean(value) && active;
+    alignCorner = null;
+
+    if (aligning) {
+      unpin();
+      status("Align: click a corner of a yellow outline, then the same corner in the model");
+    }
+
+    updatePanel();
+  }
+
+
+  /* ------------------------------------------------------------------------ */
+  /* HIDING POINTS INSIDE PARCELS                                             */
+  /* ------------------------------------------------------------------------ */
+
+  /*
+    Potree clips points with polygons in the GPU. With identity view and
+    projection matrices, a polygon is tested in plain x/y, so it becomes
+    a vertical prism: every point above or below the parcel is hidden.
+    Potree allows at most 8 corners per polygon, so larger parcels are
+    split into pieces.
+  */
+  var hiddenParcels = new Set();
+  var clipPieces = [];
+  var clipKey = "";
+  var weSetClipTask = false;
+
+  function toggleRecordHidden(record) {
+    var list = parcelsOfRecord(record);
+    var hide = !isRecordHidden(record);
+
+    list.forEach(function (parcel) {
+      if (hide) {
+        hiddenParcels.add(parcelId(parcel));
+      } else {
+        hiddenParcels.delete(parcelId(parcel));
+      }
+    });
+
+    updateHideButton();
+    updatePanel();
+
+    if (hide && window.state && state.sectionVolume) {
+      status("Points are hidden once the section is closed");
+    }
+  }
+
+  function showAllParcels() {
+    hiddenParcels.clear();
+    updateHideButton();
+    updatePanel();
+  }
+
+  function cross(o, a, b) {
+    return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  }
+
+  function cleanRing(ring) {
+    var points = ring.slice();
+
+    if (points.length > 1) {
+      var first = points[0], last = points[points.length - 1];
+      if (first[0] === last[0] && first[1] === last[1]) {
+        points.pop();
+      }
+    }
+
+    /* Drop repeated and straight-through corners */
+    var changed = true;
+    while (changed && points.length > 3) {
+      changed = false;
+      for (var i = 0; i < points.length; i++) {
+        var a = points[(i + points.length - 1) % points.length];
+        var b = points[i];
+        var c = points[(i + 1) % points.length];
+        var length = Math.hypot(c[0] - a[0], c[1] - a[1]) || 1;
+
+        if (Math.abs(cross(a, b, c)) / length < 0.01) {
+          points.splice(i, 1);
+          changed = true;
+          break;
+        }
+      }
+    }
+
+    var area = 0;
+    for (var k = 0; k < points.length; k++) {
+      var p = points[k], q = points[(k + 1) % points.length];
+      area += p[0] * q[1] - q[0] * p[1];
+    }
+
+    /* Counter-clockwise */
+    return area < 0 ? points.reverse() : points;
+  }
+
+  function insideTriangle(p, a, b, c) {
+    return cross(a, b, p) > 1e-9 && cross(b, c, p) > 1e-9 && cross(c, a, p) > 1e-9;
+  }
+
+  /* Ear clipping: triangles as index triples, counter-clockwise */
+  function triangulate(points) {
+    var indices = points.map(function (_, i) { return i; });
+    var triangles = [];
+    var guard = 0;
+
+    while (indices.length > 3 && guard++ < 10000) {
+      var cut = false;
+
+      for (var i = 0; i < indices.length; i++) {
+        var ia = indices[(i + indices.length - 1) % indices.length];
+        var ib = indices[i];
+        var ic = indices[(i + 1) % indices.length];
+        var a = points[ia], b = points[ib], c = points[ic];
+
+        if (cross(a, b, c) <= 1e-9) {
+          continue;
+        }
+
+        var blocked = indices.some(function (index) {
+          return index !== ia && index !== ib && index !== ic &&
+            insideTriangle(points[index], a, b, c);
+        });
+
+        if (!blocked) {
+          triangles.push([ia, ib, ic]);
+          indices.splice(i, 1);
+          cut = true;
+          break;
+        }
+      }
+
+      if (!cut) {
+        break;
+      }
+    }
+
+    if (indices.length === 3) {
+      triangles.push(indices.slice());
+    }
+
+    return triangles;
+  }
+
+  /* Neighbouring triangles grouped into pieces of at most 8 corners */
+  function splitRing(ring) {
+    var points = cleanRing(ring);
+
+    if (points.length < 3) {
+      return [];
+    }
+
+    if (points.length <= 8) {
+      return [points];
+    }
+
+    var triangles = triangulate(points);
+    var edgeOwners = {};
+
+    triangles.forEach(function (triangle, t) {
+      for (var e = 0; e < 3; e++) {
+        var u = triangle[e], v = triangle[(e + 1) % 3];
+        var key = Math.min(u, v) + ":" + Math.max(u, v);
+        (edgeOwners[key] = edgeOwners[key] || []).push(t);
+      }
+    });
+
+    function neighbours(t) {
+      var result = [];
+      var triangle = triangles[t];
+      for (var e = 0; e < 3; e++) {
+        var u = triangle[e], v = triangle[(e + 1) % 3];
+        (edgeOwners[Math.min(u, v) + ":" + Math.max(u, v)] || []).forEach(function (other) {
+          if (other !== t) result.push(other);
+        });
+      }
+      return result;
+    }
+
+    var used = new Array(triangles.length).fill(false);
+    var pieces = [];
+
+    for (var seed = 0; seed < triangles.length; seed++) {
+      if (used[seed]) {
+        continue;
+      }
+
+      /* Up to 6 connected triangles = up to 8 corners */
+      var group = [seed];
+      used[seed] = true;
+
+      for (var g = 0; g < group.length && group.length < 6; g++) {
+        neighbours(group[g]).forEach(function (other) {
+          if (!used[other] && group.length < 6) {
+            used[other] = true;
+            group.push(other);
+          }
+        });
+      }
+
+      /* Outline of the group: edges that belong to only one of its triangles */
+      var directed = {};
+      var count = {};
+
+      group.forEach(function (t) {
+        var triangle = triangles[t];
+        for (var e = 0; e < 3; e++) {
+          var u = triangle[e], v = triangle[(e + 1) % 3];
+          var key = Math.min(u, v) + ":" + Math.max(u, v);
+          count[key] = (count[key] || 0) + 1;
+          directed[u + ">" + v] = [u, v];
+        }
+      });
+
+      var next = {};
+      var boundary = 0;
+      var pinch = false;
+
+      Object.keys(directed).forEach(function (key) {
+        var edge = directed[key];
+        if (count[Math.min(edge[0], edge[1]) + ":" + Math.max(edge[0], edge[1])] === 1) {
+          if (next[edge[0]] !== undefined) pinch = true;
+          next[edge[0]] = edge[1];
+          boundary++;
+        }
+      });
+
+      var start = Number(Object.keys(next)[0]);
+      var loop = [start];
+      var current = next[start];
+
+      while (current !== undefined && current !== start && loop.length <= boundary) {
+        loop.push(current);
+        current = next[current];
+      }
+
+      if (!pinch && current === start && loop.length === boundary && loop.length <= 8) {
+        pieces.push(loop.map(function (index) { return points[index]; }));
+      } else {
+        /* Unusual shape: use the single triangles of this group */
+        group.forEach(function (t) {
+          pieces.push(triangles[t].map(function (index) { return points[index]; }));
+        });
+      }
+    }
+
+    return pieces;
+  }
+
+  function maxClipPieces() {
+    try {
+      var gl = viewer.renderer.getContext();
+      var vectors = gl.getParameter(gl.MAX_VERTEX_UNIFORM_VECTORS) || 1024;
+      /* Each piece uses 13 uniform slots; keep room for Potree's own */
+      return Math.max(4, Math.floor((vectors - 320) / 13));
+    } catch (error) {
+      return 40;
+    }
+  }
+
+  function buildClipPieces(shift) {
+    var Matrix4 = viewer.scene.getActiveCamera().matrixWorld.constructor;
+    var identity = new Matrix4();
+    var pieces = [];
+
+    parcels.forEach(function (parcel) {
+      if (!hiddenParcels.has(parcelId(parcel))) {
+        return;
+      }
+
+      parcel.polygons.forEach(function (rings) {
+        var moved = rings[0].map(function (point) {
+          return [point[0] + shift[0], point[1] + shift[1]];
+        });
+
+        splitRing(moved).forEach(function (piece) {
+          pieces.push({
+            name: "parcel_hide_" + parcelId(parcel),
+            initialized: true,
+            parcelPiece: true,
+            viewMatrix: identity.clone(),
+            projMatrix: identity.clone(),
+            markers: piece.map(function (point) {
+              return { position: { x: point[0], y: point[1], z: 0 } };
+            })
+          });
+        });
+      });
+    });
+
+    return pieces;
+  }
+
+  function removeClipPieces() {
+    if (!window.viewer || !viewer.scene || !viewer.scene.polygonClipVolumes) {
+      return;
+    }
+
+    var list = viewer.scene.polygonClipVolumes;
+
+    for (var i = list.length - 1; i >= 0; i--) {
+      if (list[i] && list[i].parcelPiece) {
+        list.splice(i, 1);
+      }
+    }
+  }
+
+  /* Runs every frame while Parcel Analysis is on */
+  function syncClipping() {
+    if (!window.viewer || !viewer.scene || !window.Potree) {
+      return;
+    }
+
+    var section = window.state && state.sectionVolume;
+    var want = active && hiddenParcels.size > 0 && !section;
+    var shift = getShift();
+
+    if (!want) {
+      if (clipPieces.length) {
+        removeClipPieces();
+        clipPieces = [];
+        clipKey = "";
+      }
+
+      if (weSetClipTask && !section) {
+        viewer.setClipTask(Potree.ClipTask.NONE);
+      }
+      weSetClipTask = false;
+      return;
+    }
+
+    var key = Array.from(hiddenParcels).sort().join(",") + "|" + shift.join(",");
+
+    if (key !== clipKey) {
+      removeClipPieces();
+      clipPieces = buildClipPieces(shift);
+
+      var limit = maxClipPieces();
+      if (clipPieces.length > limit) {
+        clipPieces = clipPieces.slice(0, limit);
+        status("Too many hidden parcels for this device; some stay visible", "error");
+      }
+
+      Array.prototype.push.apply(viewer.scene.polygonClipVolumes, clipPieces);
+      clipKey = key;
+    }
+
+    if (viewer.clipTask !== Potree.ClipTask.SHOW_OUTSIDE) {
+      viewer.setClipTask(Potree.ClipTask.SHOW_OUTSIDE);
+    }
+    if (viewer.clipMethod !== Potree.ClipMethod.INSIDE_ANY) {
+      viewer.setClipMethod(Potree.ClipMethod.INSIDE_ANY);
+    }
+    weSetClipTask = true;
+  }
+
+
+  /* ------------------------------------------------------------------------ */
   /* OUTLINES ON SCREEN                                                       */
   /* ------------------------------------------------------------------------ */
 
@@ -893,14 +1612,14 @@
       : null;
   }
 
-  function outlinePath(parcel) {
+  function outlinePath(parcel, shift) {
     var d = "";
 
     parcel.outline.forEach(function (points) {
       var drawing = false;
 
       points.forEach(function (point) {
-        var screen = project(point);
+        var screen = project([point[0] + shift[0], point[1] + shift[1], point[2]]);
 
         if (!screen) {
           drawing = false;
@@ -922,16 +1641,153 @@
       return;
     }
 
-    var all = "";
+    var shift = getShift();
+    var visible = "";
+    var hidden = "";
+
     parcels.forEach(function (parcel) {
-      all += outlinePath(parcel);
+      if (hiddenParcels.has(parcelId(parcel))) {
+        hidden += outlinePath(parcel, shift);
+      } else {
+        visible += outlinePath(parcel, shift);
+      }
     });
 
-    pathAll.setAttribute("d", all);
-    pathHover.setAttribute("d", hoverParcel ? outlinePath(hoverParcel) : "");
+    pathAll.setAttribute("d", visible);
+    pathHidden.setAttribute("d", hidden);
+    pathHover.setAttribute("d", hoverParcel && !aligning ? outlinePath(hoverParcel, shift) : "");
+
+    /* The first corner chosen while aligning */
+    if (alignCorner) {
+      var screen = project([alignCorner[0] + shift[0], alignCorner[1] + shift[1], alignCorner[2]]);
+      markCorner.setAttribute("visibility", screen ? "visible" : "hidden");
+      if (screen) {
+        markCorner.setAttribute("cx", screen.x.toFixed(1));
+        markCorner.setAttribute("cy", screen.y.toFixed(1));
+      }
+    } else {
+      markCorner.setAttribute("visibility", "hidden");
+    }
+
+    syncClipping();
+    updatePanelScan();
 
     frame = window.requestAnimationFrame(drawOverlay);
   }
+
+
+  /* ------------------------------------------------------------------------ */
+  /* PANEL                                                                    */
+  /* ------------------------------------------------------------------------ */
+
+  var panelScanKey = null;
+
+  function shortScanName(scan) {
+    if (!scan) {
+      return "no scan open";
+    }
+    return typeof window.displayScanName === "function"
+      ? window.displayScanName(scan)
+      : String(scan.name || scan.filename);
+  }
+
+  function updatePanelScan() {
+    var key = scanKey(activeScan());
+
+    if (key !== panelScanKey) {
+      panelScanKey = key;
+      updatePanel();
+    }
+  }
+
+  function updatePanel() {
+    if (!panel) {
+      return;
+    }
+
+    panel.hidden = !active;
+
+    if (!active) {
+      return;
+    }
+
+    var shift = getShift();
+    var hiddenNumbers = parcels
+      .filter(function (parcel) { return hiddenParcels.has(parcelId(parcel)); })
+      .map(function (parcel) { return parcel.number; });
+
+    panel.querySelector(".pp-scan").textContent = shortScanName(activeScan());
+    panel.querySelector(".pp-shift").textContent =
+      "Shift x " + (shift[0] >= 0 ? "+" : "") + shift[0].toFixed(2) +
+      " m · y " + (shift[1] >= 0 ? "+" : "") + shift[1].toFixed(2) + " m";
+
+    var alignButton = panel.querySelector(".pp-align");
+    alignButton.textContent = aligning ? "Done" : "Align";
+    alignButton.setAttribute("aria-pressed", String(aligning));
+
+    var hint = panel.querySelector(".pp-hint");
+    hint.hidden = !aligning;
+    hint.textContent = alignCorner
+      ? "Now click the same corner in the model."
+      : "Click a corner of a yellow outline, then the same corner in the model. Arrow keys: 10 cm, with Shift 1 m.";
+
+    var hiddenRow = panel.querySelector(".pp-hidden");
+    hiddenRow.hidden = hiddenNumbers.length === 0;
+    panel.querySelector(".pp-hidden-list").textContent =
+      "Hidden: " + hiddenNumbers.join(", ");
+  }
+
+  function createPanel(host) {
+    panel = document.createElement("div");
+    panel.className = "parcel-panel";
+    panel.hidden = true;
+
+    panel.innerHTML =
+      '<div class="pp-title">Parcels · <span class="pp-scan"></span></div>' +
+      '<div class="pp-shift"></div>' +
+      '<div class="pp-row">' +
+        '<button type="button" class="pp-align">Align</button>' +
+        '<button type="button" class="pp-reset">Reset</button>' +
+        '<button type="button" class="pp-copy">Copy settings</button>' +
+      "</div>" +
+      '<p class="pp-hint" hidden></p>' +
+      '<div class="pp-hidden" hidden>' +
+        '<span class="pp-hidden-list"></span> ' +
+        '<button type="button" class="pp-show-all">Show all</button>' +
+      "</div>";
+
+    panel.querySelector(".pp-align").addEventListener("click", function () {
+      setAligning(!aligning);
+    });
+
+    panel.querySelector(".pp-reset").addEventListener("click", function () {
+      resetShift();
+      status("Parcel outlines reset for this scan");
+    });
+
+    panel.querySelector(".pp-copy").addEventListener("click", function () {
+      copyText(shiftsSnippet()).then(function () {
+        status("Settings copied: paste them into parcelAnalysis in location-config.js");
+      }, function () {
+        window.prompt("Copy these settings into location-config.js", shiftsSnippet());
+      });
+    });
+
+    panel.querySelector(".pp-show-all").addEventListener("click", showAllParcels);
+
+    ["pointerdown", "wheel", "keydown"].forEach(function (type) {
+      panel.addEventListener(type, function (event) {
+        event.stopPropagation();
+      });
+    });
+
+    host.appendChild(panel);
+  }
+
+
+  /* ------------------------------------------------------------------------ */
+  /* SETUP                                                                    */
+  /* ------------------------------------------------------------------------ */
 
   function createOverlay() {
     var canvas = getCanvas();
@@ -950,11 +1806,21 @@
     pathAll = document.createElementNS(ns, "path");
     pathAll.setAttribute("class", "parcel-all");
 
+    pathHidden = document.createElementNS(ns, "path");
+    pathHidden.setAttribute("class", "parcel-hidden");
+
     pathHover = document.createElementNS(ns, "path");
     pathHover.setAttribute("class", "parcel-hover");
 
-    overlay.append(pathAll, pathHover);
+    markCorner = document.createElementNS(ns, "circle");
+    markCorner.setAttribute("class", "parcel-corner");
+    markCorner.setAttribute("r", "6");
+    markCorner.setAttribute("visibility", "hidden");
+
+    overlay.append(pathAll, pathHidden, pathHover, markCorner);
     host.appendChild(overlay);
+
+    createPanel(host);
 
     tooltip = document.createElement("div");
     tooltip.className = "parcel-tooltip";
@@ -977,17 +1843,15 @@
     */
     window.addEventListener("pointerup", onPointerUp, true);
 
+    /* Before the viewer's own keys, so arrows move outlines, not the camera */
+    window.addEventListener("keydown", onAlignKey, true);
+
     document.addEventListener("keydown", function (event) {
       if (event.key === "Escape" && pinned) {
         unpin();
       }
     });
   }
-
-
-  /* ------------------------------------------------------------------------ */
-  /* BUTTON                                                                   */
-  /* ------------------------------------------------------------------------ */
 
   function setActive(value) {
     active = Boolean(value) && isAllowed();
@@ -1007,12 +1871,19 @@
     overlay.style.display = active ? "" : "none";
 
     if (!active) {
+      aligning = false;
+      alignCorner = null;
       unpin();
       window.cancelAnimationFrame(frame);
       frame = 0;
+      /* Hidden parcels come back while the analysis is off */
+      syncClipping();
+      updatePanel();
       status("Parcel Analysis off");
       return;
     }
+
+    updatePanel();
 
     loadAll().then(function () {
       if (active && !frame) {
@@ -1093,7 +1964,13 @@
     },
     records: function () {
       return records;
-    }
+    },
+    getShift: getShift,
+    setShift: setShift,
+    hidden: function () {
+      return Array.from(hiddenParcels);
+    },
+    splitRing: splitRing
   };
 
   if (document.readyState === "loading") {
