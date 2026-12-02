@@ -24,6 +24,18 @@ liveCatalogUrl: "https://brinzauls.wi-251124.workers.dev",
   accessPasswordHash:
     "2a6c49e6ad8766527d162b795cb6b0f6a3096c54019b64581fcb4e2c24f54d64",
 
+  /*
+    Parcel Analysis: the Excel sheet in the bucket, and the shift of the
+    point clouds from the Swiss grid (LV95 = local + offset). Because the
+    path starts with "p_", the button only appears after the password.
+  */
+  parcelAnalysis: {
+    data: "p_Parzellen/261130_VOSER_BRIENZ_Parameter.xlsx",
+    offset: [2765000, 1171000],
+    cadastre: "GR0000003542",
+    sheet: "Parzellenerfassung"
+  },
+
   brandSubtitle: `
   copc viewer & point cloud model interface | for collecting, storing and
   visualizing spatial recordings and spatial visions of Brienz/Brinzauls

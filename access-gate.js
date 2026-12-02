@@ -199,6 +199,9 @@
       updateButton();
       reloadCatalog();
 
+      /* Other parts of the viewer (e.g. Parcel Analysis) can react */
+      window.dispatchEvent(new Event("accessgate:change"));
+
       return true;
     });
   }
@@ -443,6 +446,9 @@
     },
     isUnlocked: function () {
       return unlocked;
+    },
+    isEnabled: function () {
+      return enabled;
     }
   };
 
