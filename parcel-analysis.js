@@ -15,7 +15,9 @@
   - "Align" in the parcel panel moves the outlines onto the model: click
     a corner of an outline, then the same corner in the model. The
     village slides, so every scan has its own shift.
-  - "Hide points" in a pinned window hides all points inside that parcel.
+  - In a pinned window, "Hide parcel" hides all points inside the parcel;
+    "Remove buildings" hides only the buildings and fills the gap with a
+    pasture-green surface on the terrain, vegetation stays.
 
   Settings in location-config.js:
     parcelAnalysis: {
@@ -105,8 +107,8 @@
     "  background: none; font-size: 16px; line-height: 1; cursor: pointer; }",
     ".parcel-tooltip.is-pinned .pt-close { display: block; }",
     ".parcel-tooltip.is-pinned .pt-hint { display: none; }",
-    ".parcel-tooltip .pt-actions { display: none; margin: 0 0 6px; }",
-    ".parcel-tooltip.is-pinned .pt-actions { display: block; }",
+    ".parcel-tooltip .pt-actions { display: none; margin: 0 0 6px; gap: 5px; flex-wrap: wrap; }",
+    ".parcel-tooltip.is-pinned .pt-actions { display: flex; }",
     ".parcel-tooltip .pt-hide, .parcel-panel button { min-height: 0; padding: 4px 9px; border: 1px solid #555555;",
     "  border-radius: 0; color: #dddddd; background: #111111; font: inherit; font-size: 10px;",
     "  letter-spacing: 0.06em; text-transform: uppercase; cursor: pointer; }",
@@ -927,11 +929,23 @@
     return parcel.egrid || parcel.number;
   }
 
-  function isRecordHidden(record) {
+  /* "parcel", "buildings" or null for one sheet row */
+  function recordMode(record) {
     var list = parcelsOfRecord(record);
-    return list.length > 0 && list.every(function (parcel) {
-      return hiddenParcels.has(parcelId(parcel));
-    });
+
+    if (!list.length) {
+      return null;
+    }
+
+    if (list.every(function (parcel) { return hiddenParcels.has(parcelId(parcel)); })) {
+      return "parcel";
+    }
+
+    if (list.every(function (parcel) { return buildingParcels.has(parcelId(parcel)); })) {
+      return "buildings";
+    }
+
+    return null;
   }
 
   function renderTooltip(parcel) {
@@ -952,7 +966,10 @@
       "<h3>" + escapeText(record.title) + "</h3>" +
       (subtitle ? '<p class="pt-sub">' + escapeText(subtitle) + "</p>" : "") +
       '<div class="pt-hint">Click to pin and see all details</div>' +
-      '<div class="pt-actions"><button type="button" class="pt-hide"></button></div>';
+      '<div class="pt-actions">' +
+        '<button type="button" class="pt-hide" data-mode="parcel">Hide parcel</button>' +
+        '<button type="button" class="pt-hide" data-mode="buildings">Remove buildings</button>' +
+      "</div>";
 
     var group = null;
     var open = false;
@@ -986,24 +1003,32 @@
       unpin();
     });
 
-    tooltip.querySelector(".pt-hide").addEventListener("click", function (event) {
-      event.stopPropagation();
-      toggleRecordHidden(record);
+    Array.prototype.forEach.call(tooltip.querySelectorAll(".pt-hide"), function (control) {
+      control.addEventListener("click", function (event) {
+        event.stopPropagation();
+        var mode = control.dataset.mode;
+        setRecordMode(record, recordMode(record) === mode ? null : mode);
+      });
     });
 
     updateHideButton();
   }
 
   function updateHideButton() {
-    var hideButton = tooltip && tooltip.querySelector(".pt-hide");
-
-    if (!hideButton || !tooltipRecord) {
+    if (!tooltip || !tooltipRecord) {
       return;
     }
 
-    var hidden = isRecordHidden(tooltipRecord);
-    hideButton.textContent = hidden ? "Show points" : "Hide points";
-    hideButton.setAttribute("aria-pressed", String(hidden));
+    var mode = recordMode(tooltipRecord);
+
+    Array.prototype.forEach.call(tooltip.querySelectorAll(".pt-hide"), function (control) {
+      var on = control.dataset.mode === mode;
+      control.setAttribute("aria-pressed", String(on));
+      control.textContent =
+        control.dataset.mode === "parcel"
+          ? (on ? "Show parcel" : "Hide parcel")
+          : (on ? "Show buildings" : "Remove buildings");
+    });
   }
 
   function placeTooltip(clientX, clientY) {
@@ -1273,28 +1298,33 @@
   var clipKey = "";
   var weSetClipTask = false;
 
-  function toggleRecordHidden(record) {
-    var list = parcelsOfRecord(record);
-    var hide = !isRecordHidden(record);
+  /* mode: "parcel" (all points), "buildings" (buildings only) or null */
+  function setRecordMode(record, mode) {
+    parcelsOfRecord(record).forEach(function (parcel) {
+      var id = parcelId(parcel);
 
-    list.forEach(function (parcel) {
-      if (hide) {
-        hiddenParcels.add(parcelId(parcel));
-      } else {
-        hiddenParcels.delete(parcelId(parcel));
+      hiddenParcels.delete(id);
+      buildingParcels.delete(id);
+
+      if (mode === "parcel") {
+        hiddenParcels.add(id);
+      } else if (mode === "buildings") {
+        buildingParcels.add(id);
+        prepareBuildings(parcel).catch(function () {});
       }
     });
 
     updateHideButton();
     updatePanel();
 
-    if (hide && window.state && state.sectionVolume) {
-      status("Points are hidden once the section is closed");
+    if (mode === "parcel" && window.state && state.sectionVolume) {
+      status("The parcel is hidden once the section is closed");
     }
   }
 
   function showAllParcels() {
     hiddenParcels.clear();
+    buildingParcels.clear();
     updateHideButton();
     updatePanel();
   }
@@ -1603,6 +1633,576 @@
 
 
   /* ------------------------------------------------------------------------ */
+  /* REMOVING BUILDINGS                                                       */
+  /* ------------------------------------------------------------------------ */
+
+  /*
+    The scans are not classified, so buildings are found per parcel:
+      - the terrain comes from swissALTI3D (without buildings),
+      - a 1 m cell is a building where points stand more than 2.5 m above
+        the terrain and most of them are not green (trees and bushes are),
+      - building points in those cells get an internal class that is not
+        drawn; vegetation and the ground stay,
+      - a pasture-green surface on the terrain fills the gap.
+    Points that are loaded later (when zooming in) are handled as well.
+  */
+  var HIDDEN_CLASS = 31;
+  var CELL = 1;
+  var buildingParcels = new Set();
+  var buildingInfo = new Map();      /* parcel id -> { mask, grid, dz, mesh } */
+  var buildingLoading = new Map();   /* parcel id -> promise */
+  var touchedGeometries = new Set();
+  var hiddenPoints = new WeakMap();  /* geometry -> { indices, original } */
+  var buildingKey = "";
+  var three = null;
+
+  function isGreen(r, g, b) {
+    return g > r * 1.06 && g >= b;
+  }
+
+  /* three.js classes from objects Potree already created */
+  function threeClasses() {
+    if (three) {
+      return three;
+    }
+
+    var found = {};
+
+    [viewer.scene.scene, viewer.scene.sceneControls,
+      viewer.transformationTool && viewer.transformationTool.scene]
+      .filter(Boolean)
+      .forEach(function (root) {
+        root.traverse(function (object) {
+          if (!found.Mesh && object.isMesh && object.material && object.material.type === "MeshBasicMaterial") {
+            found.Mesh = object.constructor;
+            found.Material = object.material.constructor;
+          }
+        });
+      });
+
+    var attributeClass = null;
+    state.loadedClouds.forEach(function (cloud) {
+      (cloud.visibleNodes || []).some(function (node) {
+        var geometry = node.geometryNode && node.geometryNode.geometry;
+        if (geometry && geometry.attributes.position && geometry.setAttribute) {
+          /* The point geometry is a BufferGeometry: reuse its classes */
+          attributeClass = geometry.attributes.position.constructor;
+          found.Geometry = geometry.constructor;
+          return true;
+        }
+        return false;
+      });
+    });
+
+    if (found.Mesh && attributeClass) {
+      found.Attribute = attributeClass;
+      three = found;
+    }
+
+    return three;
+  }
+
+  /* Terrain heights on a 1 m grid around the parcel (Swiss grid, as in the survey) */
+  function loadTerrain(parcel) {
+    var key = "parcelTerrain:" + parcelId(parcel);
+    var cached = cacheGet(key);
+
+    if (cached) {
+      cached.z = Float32Array.from(cached.z);
+      return Promise.resolve(cached);
+    }
+
+    var margin = 3;
+    var x0 = Math.floor(parcel.bbox[0] - margin);
+    var y0 = Math.floor(parcel.bbox[1] - margin);
+    var cols = Math.ceil(parcel.bbox[2] + margin - x0) + 1;
+    var rows = Math.ceil(parcel.bbox[3] + margin - y0) + 1;
+    var z = new Float32Array(cols * rows).fill(NaN);
+
+    var tasks = [];
+
+    for (var r = 0; r < rows; r++) {
+      (function (row) {
+        tasks.push(function () {
+          var y = y0 + row + settings.offsetN;
+          var line = {
+            type: "LineString",
+            coordinates: [[x0 + settings.offsetE, y], [x0 + cols - 1 + settings.offsetE, y]]
+          };
+
+          var url =
+            GEO_API + "/profile.json?sr=2056&nb_points=" + Math.max(2, cols * 2) +
+            "&geom=" + encodeURIComponent(JSON.stringify(line));
+
+          return fetch(url)
+            .then(function (response) {
+              return response.ok ? response.json() : [];
+            })
+            .then(function (points) {
+              var samples = (points || []).map(function (point) {
+                var alts = point.alts || {};
+                return [
+                  point.easting - settings.offsetE,
+                  Number(alts.COMB !== undefined ? alts.COMB : alts.DTM2 !== undefined ? alts.DTM2 : alts.DTM25)
+                ];
+              }).filter(function (sample) {
+                return isFinite(sample[1]);
+              }).sort(function (a, b) {
+                return a[0] - b[0];
+              });
+
+              /* Resample the profile onto the grid columns */
+              var k = 0;
+              for (var c = 0; c < cols && samples.length; c++) {
+                var x = x0 + c;
+                while (k < samples.length - 2 && samples[k + 1][0] < x) {
+                  k++;
+                }
+                var a = samples[k], b = samples[Math.min(k + 1, samples.length - 1)];
+                var t = b[0] > a[0] ? Math.min(1, Math.max(0, (x - a[0]) / (b[0] - a[0]))) : 0;
+                z[row * cols + c] = a[1] + (b[1] - a[1]) * t;
+              }
+            })
+            .catch(function () {});
+        });
+      })(r);
+    }
+
+    return runLimited(tasks, 6).then(function () {
+      var grid = { x0: x0, y0: y0, cols: cols, rows: rows, z: z };
+      cacheSet(key, { x0: x0, y0: y0, cols: cols, rows: rows, z: Array.from(z) });
+      return grid;
+    });
+  }
+
+  /* Terrain height at survey coordinates (bilinear) */
+  function terrainAt(grid, x, y) {
+    var fx = x - grid.x0, fy = y - grid.y0;
+    var c = Math.floor(fx), r = Math.floor(fy);
+
+    if (c < 0 || r < 0 || c >= grid.cols - 1 || r >= grid.rows - 1) {
+      return NaN;
+    }
+
+    var tx = fx - c, ty = fy - r;
+    var i = r * grid.cols + c;
+    var z00 = grid.z[i], z10 = grid.z[i + 1], z01 = grid.z[i + grid.cols], z11 = grid.z[i + grid.cols + 1];
+
+    return (z00 * (1 - tx) + z10 * tx) * (1 - ty) + (z01 * (1 - tx) + z11 * tx) * ty;
+  }
+
+  function insideParcel(parcel, x, y) {
+    var box = parcel.bbox;
+
+    if (x < box[0] || x > box[2] || y < box[1] || y > box[3]) {
+      return false;
+    }
+
+    return parcel.polygons.some(function (rings) {
+      return inRing(x, y, rings[0]) &&
+        !rings.slice(1).some(function (hole) {
+          return inRing(x, y, hole);
+        });
+    });
+  }
+
+  /* Every loaded point of the visible scans, in world coordinates */
+  function forEachLoadedPoint(callback) {
+    state.loadedClouds.forEach(function (cloud) {
+      if (cloud.visible === false) {
+        return;
+      }
+
+      (cloud.visibleNodes || []).forEach(function (node) {
+        var geometry = node.geometryNode && node.geometryNode.geometry;
+        var position = geometry && geometry.attributes.position;
+        var color = geometry && (geometry.attributes.rgba || geometry.attributes.color);
+
+        if (!position) {
+          return;
+        }
+
+        var m = node.sceneNode.matrixWorld.elements;
+        var p = position.array;
+        var c = color ? color.array : null;
+        var cs = color ? color.itemSize : 0;
+
+        for (var i = 0; i < position.count; i++) {
+          callback(
+            p[i * 3] + m[12], p[i * 3 + 1] + m[13], p[i * 3 + 2] + m[14],
+            c ? c[i * cs] : 0, c ? c[i * cs + 1] : 0, c ? c[i * cs + 2] : 0
+          );
+        }
+      });
+    });
+  }
+
+  /* Finds the building cells of a parcel from the points loaded now */
+  function detectBuildings(parcel, grid, shift) {
+    var box = parcel.bbox;
+    var cols = Math.ceil((box[2] - box[0]) / CELL) + 1;
+    var rows = Math.ceil((box[3] - box[1]) / CELL) + 1;
+    var high = new Uint16Array(cols * rows);
+    var highGreen = new Uint16Array(cols * rows);
+    var groundDiffs = [];
+    var points = [];
+
+    forEachLoadedPoint(function (x, y, z, r, g, b) {
+      var sx = x - shift[0], sy = y - shift[1];
+
+      if (!insideParcel(parcel, sx, sy)) {
+        return;
+      }
+
+      var ground = terrainAt(grid, sx, sy);
+      if (!isFinite(ground)) {
+        return;
+      }
+
+      var h = z - ground;
+      if (Math.abs(h) < 2 && groundDiffs.length < 20000) {
+        groundDiffs.push(h);
+      }
+      points.push(sx, sy, h, isGreen(r, g, b) ? 1 : 0);
+    });
+
+    /* The scan and the terrain model differ a little in height */
+    groundDiffs.sort(function (a, b) { return a - b; });
+    var dz = groundDiffs.length ? groundDiffs[Math.floor(groundDiffs.length * 0.3)] : 0;
+
+    for (var i = 0; i < points.length; i += 4) {
+      if (points[i + 2] - dz > 2.5) {
+        var cell = Math.floor((points[i + 1] - box[1]) / CELL) * cols + Math.floor((points[i] - box[0]) / CELL);
+        high[cell]++;
+        if (points[i + 3]) {
+          highGreen[cell]++;
+        }
+      }
+    }
+
+    var mask = new Uint8Array(cols * rows);
+    for (var k = 0; k < mask.length; k++) {
+      mask[k] = high[k] >= 2 && highGreen[k] / high[k] < 0.4 ? 1 : 0;
+    }
+
+    /* Drop small spots (a chimney of a neighbour, noise): fewer than 4 cells */
+    var seen = new Uint8Array(mask.length);
+    for (var s = 0; s < mask.length; s++) {
+      if (!mask[s] || seen[s]) continue;
+      var stack = [s], group = [];
+      seen[s] = 1;
+      while (stack.length) {
+        var q = stack.pop();
+        group.push(q);
+        var qc = q % cols, qr = (q - qc) / cols;
+        [[1, 0], [-1, 0], [0, 1], [0, -1]].forEach(function (d) {
+          var nc = qc + d[0], nr = qr + d[1];
+          if (nc < 0 || nr < 0 || nc >= cols || nr >= rows) return;
+          var n = nr * cols + nc;
+          if (mask[n] && !seen[n]) {
+            seen[n] = 1;
+            stack.push(n);
+          }
+        });
+      }
+      if (group.length < 4) {
+        group.forEach(function (cell) { mask[cell] = 0; });
+      }
+    }
+
+    /* One cell more around it, for walls and eaves */
+    var grown = mask.slice();
+    for (var m = 0; m < mask.length; m++) {
+      if (!mask[m]) continue;
+      var mc = m % cols, mr = (m - mc) / cols;
+      for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+          var gc = mc + dx, gr = mr + dy;
+          if (gc >= 0 && gr >= 0 && gc < cols && gr < rows) {
+            grown[gr * cols + gc] = 1;
+          }
+        }
+      }
+    }
+
+    var count = 0;
+    for (var t = 0; t < grown.length; t++) count += grown[t];
+
+    return { mask: grown, cols: cols, rows: rows, dz: dz, cells: count, grid: grid };
+  }
+
+  function inBuildingCell(parcel, info, sx, sy) {
+    var box = parcel.bbox;
+    var c = Math.floor((sx - box[0]) / CELL), r = Math.floor((sy - box[1]) / CELL);
+    return c >= 0 && r >= 0 && c < info.cols && r < info.rows && info.mask[r * info.cols + c] === 1;
+  }
+
+  /* Pasture-green surface on the terrain where the building stood */
+  function buildFill(parcel, info, shift) {
+    var classes = threeClasses();
+    if (!classes) {
+      return null;
+    }
+
+    var box = parcel.bbox;
+    var step = 0.5;
+    var positions = [];
+    var colors = [];
+    var seed = 1;
+
+    function noise() {
+      seed = (seed * 16807) % 2147483647;
+      return seed / 2147483647;
+    }
+
+    function vertex(sx, sy) {
+      var z = terrainAt(info.grid, sx, sy) + info.dz + 0.05;
+      positions.push(sx + shift[0], sy + shift[1], z);
+      var n = noise();
+      /* Meadow greens with some variation */
+      colors.push(0.30 + n * 0.10, 0.45 + n * 0.12, 0.20 + n * 0.06);
+    }
+
+    for (var y = box[1]; y < box[3]; y += step) {
+      for (var x = box[0]; x < box[2]; x += step) {
+        var cx = x + step / 2, cy = y + step / 2;
+        if (!inBuildingCell(parcel, info, cx, cy) || !insideParcel(parcel, cx, cy)) continue;
+        if (!isFinite(terrainAt(info.grid, x, y)) || !isFinite(terrainAt(info.grid, x + step, y + step))) continue;
+
+        vertex(x, y); vertex(x + step, y); vertex(x + step, y + step);
+        vertex(x, y); vertex(x + step, y + step); vertex(x, y + step);
+      }
+    }
+
+    if (!positions.length) {
+      return null;
+    }
+
+    var geometry = new classes.Geometry();
+    geometry.setAttribute("position", new classes.Attribute(new Float32Array(positions), 3));
+    geometry.setAttribute("color", new classes.Attribute(new Float32Array(colors), 3));
+    geometry.computeBoundingSphere();
+
+    var material = new classes.Material({ vertexColors: true, side: 2 });
+    var mesh = new classes.Mesh(geometry, material);
+    mesh.name = "parcel_fill_" + parcelId(parcel);
+    mesh.frustumCulled = false;
+
+    return mesh;
+  }
+
+  function removeFill(info) {
+    if (info && info.mesh) {
+      viewer.scene.scene.remove(info.mesh);
+      info.mesh.geometry.dispose();
+      info.mesh.material.dispose();
+      info.mesh = null;
+    }
+  }
+
+  /* Detects the buildings of a parcel (once per shift) and adds the fill */
+  function prepareBuildings(parcel) {
+    var id = parcelId(parcel);
+    var shift = getShift();
+    var key = id + "|" + shift.join(",");
+
+    var known = buildingInfo.get(id);
+    if (known && known.key === key) {
+      return Promise.resolve(known);
+    }
+
+    if (buildingLoading.has(key)) {
+      return buildingLoading.get(key);
+    }
+
+    status("Finding buildings on parcel " + parcel.number + "…");
+
+    var promise = loadTerrain(parcel).then(function (grid) {
+      removeFill(buildingInfo.get(id));
+
+      var info = detectBuildings(parcel, grid, shift);
+      info.key = key;
+      info.shift = shift;
+      info.mesh = buildFill(parcel, info, shift);
+
+      if (info.mesh && buildingParcels.has(id) && active) {
+        viewer.scene.scene.add(info.mesh);
+      }
+
+      buildingInfo.set(id, info);
+      buildingLoading.delete(key);
+      buildingKey = "";
+
+      status(
+        info.cells
+          ? "Parcel " + parcel.number + ": buildings removed (" + info.cells + " m²)"
+          : "Parcel " + parcel.number + ": no building found. Zoom in closer and try again"
+      );
+
+      return info;
+    }).catch(function (error) {
+      console.error("Parcel Analysis (buildings):", error);
+      /* Remember the failure, so it is not retried on every frame */
+      buildingInfo.set(id, { key: key, failed: true, mask: new Uint8Array(0), cols: 0, rows: 0, cells: 0 });
+      buildingLoading.delete(key);
+      status("Could not find the buildings of parcel " + parcel.number, "error");
+      throw error;
+    });
+
+    buildingLoading.set(key, promise);
+    return promise;
+  }
+
+  function ensureHiddenClass() {
+    var classes = viewer.classifications;
+
+    if (classes && (!classes[HIDDEN_CLASS] || classes[HIDDEN_CLASS].visible !== false)) {
+      var copy = Object.assign({}, classes);
+      copy[HIDDEN_CLASS] = { visible: false, name: "hidden by parcel analysis", color: [0, 0, 0, 1] };
+      viewer.setClassifications(copy);
+    }
+  }
+
+  function restoreGeometry(geometry) {
+    var stored = hiddenPoints.get(geometry);
+    var attribute = geometry.attributes.classification;
+
+    if (stored && attribute) {
+      for (var i = 0; i < stored.indices.length; i++) {
+        attribute.array[stored.indices[i]] = stored.original[i];
+      }
+      attribute.needsUpdate = true;
+    }
+
+    hiddenPoints.delete(geometry);
+    geometry._parcelBuildingKey = null;
+  }
+
+  function restoreAllGeometries() {
+    touchedGeometries.forEach(restoreGeometry);
+    touchedGeometries.clear();
+  }
+
+  /* Runs every frame: marks building points in nodes that are new or outdated */
+  function syncBuildings() {
+    if (!window.viewer || !window.state || !state.loadedClouds) {
+      return;
+    }
+
+    var shift = getShift();
+    var ready = [];
+
+    buildingParcels.forEach(function (id) {
+      var parcel = parcels.find(function (p) { return parcelId(p) === id; });
+      var info = buildingInfo.get(id);
+
+      if (!parcel) return;
+
+      if (!info || info.key !== id + "|" + shift.join(",")) {
+        prepareBuildings(parcel).catch(function () {});
+        return;
+      }
+
+      if (!info.failed) {
+        ready.push({ parcel: parcel, info: info });
+      }
+    });
+
+    /* Fill surfaces: shown only for parcels that are removed right now */
+    buildingInfo.forEach(function (info, id) {
+      if (!info.mesh) return;
+      var show = active && buildingParcels.has(id);
+      var shown = info.mesh.parent === viewer.scene.scene;
+      if (show && !shown) viewer.scene.scene.add(info.mesh);
+      if (!show && shown) viewer.scene.scene.remove(info.mesh);
+    });
+
+    var key = active
+      ? ready.map(function (entry) { return entry.info.key; }).sort().join(";")
+      : "";
+
+    if (key !== buildingKey) {
+      restoreAllGeometries();
+      buildingKey = key;
+    }
+
+    if (!key) {
+      return;
+    }
+
+    ensureHiddenClass();
+
+    state.loadedClouds.forEach(function (cloud) {
+      (cloud.visibleNodes || []).forEach(function (node) {
+        var geometry = node.geometryNode && node.geometryNode.geometry;
+
+        if (!geometry || geometry._parcelBuildingKey === key) {
+          return;
+        }
+
+        var position = geometry.attributes.position;
+        var classification = geometry.attributes.classification;
+        var color = geometry.attributes.rgba || geometry.attributes.color;
+
+        geometry._parcelBuildingKey = key;
+
+        if (!position || !classification) {
+          return;
+        }
+
+        var m = node.sceneNode.matrixWorld.elements;
+        var p = position.array;
+        var c = color ? color.array : null;
+        var cs = color ? color.itemSize : 0;
+        var indices = [];
+        var original = [];
+
+        /* No bounding-box shortcut here: depending on the format, node
+           boxes are stored relative to the node or in world coordinates.
+           The cell test below rejects points outside a parcel quickly. */
+        var relevant = ready;
+
+        for (var i = 0; i < position.count; i++) {
+          var sx = p[i * 3] + m[12] - shift[0];
+          var sy = p[i * 3 + 1] + m[13] - shift[1];
+          var z = p[i * 3 + 2] + m[14];
+
+          for (var e = 0; e < relevant.length; e++) {
+            var entry = relevant[e];
+            if (!inBuildingCell(entry.parcel, entry.info, sx, sy) || !insideParcel(entry.parcel, sx, sy)) {
+              continue;
+            }
+
+            var ground = terrainAt(entry.info.grid, sx, sy) + entry.info.dz;
+            var green = c ? isGreen(c[i * cs], c[i * cs + 1], c[i * cs + 2]) : false;
+
+            /*
+              In a building cell everything that is not vegetation goes,
+              including the foot of the walls: the meadow surface replaces it
+            */
+            if (z - ground > -1 && !green) {
+              indices.push(i);
+              original.push(classification.array[i]);
+              classification.array[i] = HIDDEN_CLASS;
+            }
+            break;
+          }
+        }
+
+        if (indices.length) {
+          hiddenPoints.set(geometry, {
+            indices: Uint32Array.from(indices),
+            original: Uint8Array.from(original)
+          });
+          touchedGeometries.add(geometry);
+          classification.needsUpdate = true;
+        }
+      });
+    });
+  }
+
+
+  /* ------------------------------------------------------------------------ */
   /* OUTLINES ON SCREEN                                                       */
   /* ------------------------------------------------------------------------ */
 
@@ -1646,7 +2246,7 @@
     var hidden = "";
 
     parcels.forEach(function (parcel) {
-      if (hiddenParcels.has(parcelId(parcel))) {
+      if (hiddenParcels.has(parcelId(parcel)) || buildingParcels.has(parcelId(parcel))) {
         hidden += outlinePath(parcel, shift);
       } else {
         visible += outlinePath(parcel, shift);
@@ -1670,6 +2270,7 @@
     }
 
     syncClipping();
+    syncBuildings();
     updatePanelScan();
 
     frame = window.requestAnimationFrame(drawOverlay);
@@ -1715,6 +2316,9 @@
     var hiddenNumbers = parcels
       .filter(function (parcel) { return hiddenParcels.has(parcelId(parcel)); })
       .map(function (parcel) { return parcel.number; });
+    var buildingNumbers = parcels
+      .filter(function (parcel) { return buildingParcels.has(parcelId(parcel)); })
+      .map(function (parcel) { return parcel.number; });
 
     panel.querySelector(".pp-scan").textContent = shortScanName(activeScan());
     panel.querySelector(".pp-shift").textContent =
@@ -1732,9 +2336,11 @@
       : "Click a corner of a yellow outline, then the same corner in the model. Arrow keys: 10 cm, with Shift 1 m.";
 
     var hiddenRow = panel.querySelector(".pp-hidden");
-    hiddenRow.hidden = hiddenNumbers.length === 0;
-    panel.querySelector(".pp-hidden-list").textContent =
-      "Hidden: " + hiddenNumbers.join(", ");
+    hiddenRow.hidden = hiddenNumbers.length + buildingNumbers.length === 0;
+    panel.querySelector(".pp-hidden-list").textContent = [
+      hiddenNumbers.length ? "Hidden: " + hiddenNumbers.join(", ") : "",
+      buildingNumbers.length ? "Without buildings: " + buildingNumbers.join(", ") : ""
+    ].filter(Boolean).join(" · ");
   }
 
   function createPanel(host) {
@@ -1878,6 +2484,7 @@
       frame = 0;
       /* Hidden parcels come back while the analysis is off */
       syncClipping();
+      syncBuildings();
       updatePanel();
       status("Parcel Analysis off");
       return;
@@ -1969,6 +2576,9 @@
     setShift: setShift,
     hidden: function () {
       return Array.from(hiddenParcels);
+    },
+    withoutBuildings: function () {
+      return Array.from(buildingParcels);
     },
     splitRing: splitRing
   };
