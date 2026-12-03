@@ -2427,14 +2427,17 @@
   }
 
   /*
-    Conifers for "Plant trees" (spruce and fir, as around Brienz/Brinzauls):
-    narrow cones with branch tiers, lower branches close to the ground and
-    a short trunk below. Points sit on and just inside the crown surface,
-    like the photogrammetric trees in the scan. Colours come from the
-    darker crowns sampled nearby (dark blue-green); without enough samples
-    a fixed spruce palette is used. Positions, sizes and shapes come from a
-    random sequence seeded with the parcel, so a parcel always gets the
-    same trees.
+    Conifers for "Plant trees" (spruce and fir, as around Brienz/Brinzauls).
+    Two kinds, mixed at random:
+      - branch whorls: tiers of drooping branches, each a loose sleeve of
+        needle points,
+      - needle tufts: the crown built from many small flat clumps of
+        needles, cloudy like the photogrammetric trees in the scan.
+    No trunk: the lowest branches reach close to the ground. Colours come
+    from the darker crowns sampled nearby (dark blue-green); without enough
+    samples a fixed spruce palette is used. Trees are 3 to 13 m tall and
+    stand close together. Positions, sizes and shapes come from a random
+    sequence seeded with the parcel, so a parcel always gets the same trees.
   */
   var CONIFER_PALETTE = [[38, 58, 40], [30, 48, 34], [46, 66, 46], [26, 40, 30], [52, 72, 50], [34, 54, 44]];
 
@@ -2446,6 +2449,10 @@
     function random() {
       seed = (seed * 16807) % 2147483647;
       return seed / 2147483647;
+    }
+    /* Roughly normal distribution (for fuzz around branches and tufts) */
+    function gauss() {
+      return (random() + random() + random() - 1.5) * 1.15;
     }
 
     var cells = info.cells;
@@ -2471,95 +2478,108 @@
     }
 
     var added = 0;
-    function push(x, y, z, colour) {
-      positions.push(x + shift[0], y + shift[1], z);
-      colours.push(colour[0], colour[1], colour[2]);
-      added++;
-    }
-
-    function needleColour(light) {
+    function push(x, y, z, light) {
       var base = palette[Math.floor(random() * palette.length)];
-      var k = light * (0.88 + random() * 0.24);
+      var k = light * (0.85 + random() * 0.3);
+      positions.push(x + shift[0], y + shift[1], z);
       /* A touch of blue-green, as spruce and fir needles */
-      return [
+      colours.push(
         Math.min(1, base[0] / 255 * k * 0.92),
         Math.min(1, base[1] / 255 * k),
         Math.min(1, base[2] / 255 * k * 1.05)
-      ];
+      );
+      added++;
+    }
+
+    /* Spacing of the needle points: as dense as the scan, but not finer than 12 cm */
+    var step = Math.max(0.12, spacing);
+
+    /* Branch whorls: every 35-60 cm a ring of 5-7 drooping branches */
+    function whorlTree(x, y, ground, height) {
+      var radius = height * (0.15 + random() * 0.05);
+      var start = Math.min(0.8, height * (0.03 + random() * 0.07));
+      var z = start;
+
+      while (z < height * 0.97) {
+        var t = (z - start) / (height - start);
+        var length = radius * Math.pow(1 - t, 0.9) + 0.15;
+        var branches = 5 + Math.floor(random() * 3);
+
+        for (var b = 0; b < branches; b++) {
+          var angle = random() * Math.PI * 2;
+          var count = Math.max(6, Math.round(length * 3.5 / step));
+
+          for (var i = 0; i < count; i++) {
+            var s = Math.pow(random(), 0.8);                     /* along the branch */
+            var droop = -0.35 * length * s * s;                  /* tips hang down */
+            var fuzz = 0.12 + 0.28 * s * (1 - t * 0.5);          /* sleeve widens to the tip */
+            push(
+              x + Math.cos(angle) * s * length + gauss() * fuzz,
+              y + Math.sin(angle) * s * length + gauss() * fuzz,
+              ground + z + droop + gauss() * fuzz * 0.6,
+              0.65 + 0.35 * t + 0.15 * s
+            );
+          }
+        }
+        z += 0.35 + random() * 0.25;
+      }
+
+      /* Leader at the top */
+      for (var k = 0; k < 6; k++) {
+        push(x + gauss() * 0.03, y + gauss() * 0.03, ground + height - k * 0.12, 1.05);
+      }
+      return radius;
+    }
+
+    /* Needle tufts: the crown as many small flat clumps */
+    function tuftTree(x, y, ground, height) {
+      var radius = height * (0.15 + random() * 0.05);
+      var start = Math.min(0.8, height * (0.03 + random() * 0.07));
+      var tufts = Math.round(height * height * 1.4);
+
+      for (var n = 0; n < tufts; n++) {
+        var t = 1 - Math.sqrt(random());
+        var z = start + t * (height - start);
+        var reach = radius * Math.pow(1 - t, 0.9);
+        var r = reach * (0.35 + random() * 0.65);
+        var angle = random() * Math.PI * 2;
+        var cx = x + Math.cos(angle) * r;
+        var cy = y + Math.sin(angle) * r;
+        var cz = z - 0.25 * r;
+        var size = (0.25 + random() * 0.3) * (0.6 + 0.4 * (1 - t));
+        var count = Math.max(4, Math.round(4 * Math.PI * size * size / (step * step) * 0.7));
+        var light = 0.6 + 0.4 * t + 0.25 * (reach > 0.01 ? r / reach : 1);
+
+        for (var i = 0; i < count; i++) {
+          /* Random direction on a flattened sphere */
+          var dx = gauss(), dy = gauss(), dz = gauss();
+          var len = Math.hypot(dx, dy, dz) || 1;
+          var d = size * (0.7 + random() * 0.3) / len;
+          push(cx + dx * d, cy + dy * d, ground + cz + dz * d * 0.6, light);
+        }
+      }
+      return radius;
     }
 
     /*
-      One conifer: height, crown base radius, height where the branches
-      start, distance between branch tiers. Tiers flare out and droop a
-      little at their lower edge, which gives the layered silhouette.
+      Trees close together: about one per 15 m², up to 40. Heights 3 to
+      13 m, more small than tall ones; crowns may touch and overlap a little.
     */
-    function conifer(x, y, ground, height, radius, crownStart, tier) {
-      var crownHeight = height - crownStart;
-
-      /* Trunk, visible below the lowest branches and a little into the crown */
-      var trunkTop = crownStart + crownHeight * 0.25;
-      var trunkRadius = Math.max(0.12, radius * 0.07);
-      var steps = Math.max(2, Math.round(trunkTop / (spacing * 0.7)));
-      for (var s = 0; s < steps; s++) {
-        for (var a = 0; a < 4; a++) {
-          var phi = random() * Math.PI * 2;
-          var shade = 0.75 + random() * 0.3;
-          push(
-            x + Math.cos(phi) * trunkRadius, y + Math.sin(phi) * trunkRadius,
-            ground + (s + random()) / steps * trunkTop,
-            [0.27 * shade, 0.22 * shade, 0.18 * shade]
-          );
-        }
-      }
-
-      /* Crown surface: lateral area of the cone, at the scan's point density */
-      var slant = Math.hypot(radius, crownHeight);
-      var area = Math.PI * radius * slant;
-      var count = Math.min(40000, Math.round(area / (spacing * spacing) * 1.3));
-
-      for (var i = 0; i < count; i++) {
-        /* Height along the crown, more points low down where the cone is wider */
-        var t = 1 - Math.sqrt(random());
-        var z = crownStart + t * crownHeight;
-
-        /* Slightly concave cone; tiers flare out towards their lower edge */
-        var r = radius * Math.pow(1 - t, 0.95);
-        var phase = (z / tier) % 1;
-        r *= 0.72 + 0.28 * (1 - phase);
-        /* Some points inside the crown, most on the surface */
-        var depth = random() < 0.25 ? 0.45 + random() * 0.45 : 0.92 + random() * 0.12;
-        var angle = random() * Math.PI * 2;
-        var rr = r * depth;
-        /* Branch tips droop */
-        var droop = (1 - phase) * tier * 0.35 * depth;
-
-        var light = (0.62 + 0.38 * t) * (depth < 0.9 ? 0.7 : 1) * (0.85 + 0.15 * (1 - phase));
-        push(x + Math.cos(angle) * rr, y + Math.sin(angle) * rr, ground + z - droop, needleColour(light));
-      }
-
-      /* Pointed leader at the top */
-      for (var k = 0; k < 6; k++) {
-        push(x, y, ground + height - k * spacing * 0.5, needleColour(1.05));
-      }
-    }
-
-    /* Trees: about one per 40 m², up to 16, crowns not overlapping much */
     var area = spots.length * CELL * CELL;
-    var wanted = Math.max(1, Math.min(16, Math.round(area / 40)));
+    var wanted = Math.max(1, Math.min(40, Math.round(area / 15)));
     var trees = [];
 
-    for (var attempt = 0; attempt < 600 && trees.length < wanted; attempt++) {
+    for (var attempt = 0; attempt < 1500 && trees.length < wanted; attempt++) {
       var cell = spots[Math.floor(random() * spots.length)];
       var col = cell % cells.cols, row = (cell - col) / cells.cols;
       var tx = cells.x0 + (col + random()) * CELL;
       var ty = cells.y0 + (row + random()) * CELL;
       if (buildingCell(info, parcel, tx, ty) < 0) continue;
 
-      var height = 10 + random() * 14;                    /* 10 to 24 m */
-      var radius = height * (0.15 + random() * 0.06);     /* slender: 1.5 to 5 m */
-
+      var height = 3 + Math.pow(random(), 1.3) * 10;
+      var radius = height * 0.17;
       var fits = trees.every(function (tree) {
-        return Math.hypot(tree.x - tx, tree.y - ty) > (tree.radius + radius) * 0.85;
+        return Math.hypot(tree.x - tx, tree.y - ty) > (tree.radius + radius) * 0.6;
       });
       if (!fits) continue;
 
@@ -2569,33 +2589,12 @@
     trees.forEach(function (tree) {
       var ground = groundAt(tree.x, tree.y);
       if (!isFinite(ground)) return;
-      var crownStart = tree.height * (0.08 + random() * 0.17);   /* branches from 1 to 5 m */
-      var tier = 0.55 + random() * 0.35;
-      conifer(tree.x, tree.y, ground, tree.height, tree.radius, crownStart, tier);
+      if (random() < 0.5) {
+        whorlTree(tree.x, tree.y, ground, tree.height);
+      } else {
+        tuftTree(tree.x, tree.y, ground, tree.height);
+      }
     });
-
-    /* Young firs between the trees */
-    var young = Math.round(wanted * 1.2);
-    for (var b = 0, tries = 0; b < young && tries < 400; tries++) {
-      var yc = spots[Math.floor(random() * spots.length)];
-      var ycol = yc % cells.cols, yrow = (yc - ycol) / cells.cols;
-      var yx = cells.x0 + (ycol + random()) * CELL;
-      var yy = cells.y0 + (yrow + random()) * CELL;
-      if (buildingCell(info, parcel, yx, yy) < 0) continue;
-
-      var yh = 1.5 + random() * 3;
-      var yr = yh * (0.25 + random() * 0.1);
-      var free = trees.every(function (tree) {
-        return Math.hypot(tree.x - yx, tree.y - yy) > tree.radius * 0.9 + yr;
-      });
-      if (!free) continue;
-
-      var yg = groundAt(yx, yy);
-      if (!isFinite(yg)) continue;
-      conifer(yx, yy, yg, yh, yr, yh * 0.05, 0.35 + random() * 0.15);
-      trees.push({ x: yx, y: yy, height: yh, radius: yr });
-      b++;
-    }
 
     return added;
   }
