@@ -1639,22 +1639,40 @@
   /*
     The scans are not classified, so buildings are found per parcel:
       - the terrain comes from swissALTI3D (without buildings),
-      - a 1 m cell is a building where points stand more than 2.5 m above
-        the terrain and most of them are not green (trees and bushes are),
-      - building points in those cells get an internal class that is not
-        drawn; vegetation and the ground stay,
-      - a pasture-green surface on the terrain fills the gap.
-    Points that are loaded later (when zooming in) are handled as well.
+      - on a 0.5 m grid, a cell is roof where points stand clearly above the
+        terrain, most of them are not green and they form a smooth surface
+        (tree crowns are bumpy and green),
+      - small spots are dropped, small enclosed gaps (dark skylights,
+        shadows) are closed, and the outline grows by 1 m for walls and eaves,
+      - building points get an internal class that is not drawn; vegetation
+        above the roof and the ground around stay,
+      - new points on the terrain fill the gap, as dense as the points
+        around, in one of three shades from grey to meadow green that follow
+        the colour of the ground nearby.
+    When zooming in or out (more or fewer points loaded) the detection and
+    the fill are redone, so the fill keeps the density of its surroundings.
   */
   var HIDDEN_CLASS = 31;
-  var CELL = 1;
+  var CELL = 0.5;
+  var ROOF_MIN = 1.8;          /* m above terrain: lowest roofs (garages, sheds) */
+  var ROOF_SURE = 3.0;         /* m above terrain: above this colour alone decides */
+  var GROW_CELLS = 2;          /* 1 m around the roof for walls and eaves */
+  var MAX_FILL_POINTS = 400000;
   var buildingParcels = new Set();
-  var buildingInfo = new Map();      /* parcel id -> { mask, grid, dz, mesh } */
-  var buildingLoading = new Map();   /* parcel id -> promise */
+  var buildingInfo = new Map();      /* parcel id -> { mask, roof, grid, dz, fill } */
+  var buildingLoading = new Map();   /* key -> promise */
   var touchedGeometries = new Set();
   var hiddenPoints = new WeakMap();  /* geometry -> { indices, original } */
   var buildingKey = "";
   var three = null;
+  var loadWatch = { total: 0, since: 0 };
+
+  /* Three shades from grey to meadow, as hue; brightness comes from the surroundings */
+  var FILL_SHADES = [
+    [0.49, 0.50, 0.46],   /* grey: gravel, paths, asphalt nearby */
+    [0.45, 0.51, 0.39],   /* grey-green: worn or dry meadow */
+    [0.37, 0.52, 0.28]    /* pasture green */
+  ];
 
   function isGreen(r, g, b) {
     return g > r * 1.06 && g >= b;
@@ -1668,34 +1686,31 @@
 
     var found = {};
 
-    [viewer.scene.scene, viewer.scene.sceneControls,
-      viewer.transformationTool && viewer.transformationTool.scene]
-      .filter(Boolean)
-      .forEach(function (root) {
-        root.traverse(function (object) {
-          if (!found.Mesh && object.isMesh && object.material && object.material.type === "MeshBasicMaterial") {
-            found.Mesh = object.constructor;
-            found.Material = object.material.constructor;
-          }
-        });
-      });
-
-    var attributeClass = null;
     state.loadedClouds.forEach(function (cloud) {
+      if (!found.RawMaterial && cloud.material) {
+        /* PointCloudMaterial extends RawShaderMaterial */
+        var proto = Object.getPrototypeOf(cloud.material);
+        while (proto && !Object.prototype.hasOwnProperty.call(proto, "isRawShaderMaterial")) {
+          proto = Object.getPrototypeOf(proto);
+        }
+        if (proto) {
+          found.RawMaterial = proto.constructor;
+        }
+      }
+
       (cloud.visibleNodes || []).some(function (node) {
         var geometry = node.geometryNode && node.geometryNode.geometry;
-        if (geometry && geometry.attributes.position && geometry.setAttribute) {
-          /* The point geometry is a BufferGeometry: reuse its classes */
-          attributeClass = geometry.attributes.position.constructor;
+        if (geometry && geometry.attributes.position && geometry.setAttribute && node.sceneNode) {
+          found.Points = node.sceneNode.constructor;
           found.Geometry = geometry.constructor;
+          found.Attribute = geometry.attributes.position.constructor;
           return true;
         }
         return false;
       });
     });
 
-    if (found.Mesh && attributeClass) {
-      found.Attribute = attributeClass;
+    if (found.RawMaterial && found.Points && found.Geometry && found.Attribute) {
       three = found;
     }
 
@@ -1712,7 +1727,7 @@
       return Promise.resolve(cached);
     }
 
-    var margin = 3;
+    var margin = 4;
     var x0 = Math.floor(parcel.bbox[0] - margin);
     var y0 = Math.floor(parcel.bbox[1] - margin);
     var cols = Math.ceil(parcel.bbox[2] + margin - x0) + 1;
@@ -1837,140 +1852,348 @@
     });
   }
 
-  /* Finds the building cells of a parcel from the points loaded now */
+  /* Number of points loaded right now (cheap: counts per node) */
+  function loadedPointTotal() {
+    var total = 0;
+    state.loadedClouds.forEach(function (cloud) {
+      if (cloud.visible === false) return;
+      (cloud.visibleNodes || []).forEach(function (node) {
+        var geometry = node.geometryNode && node.geometryNode.geometry;
+        if (geometry && geometry.attributes.position) {
+          total += geometry.attributes.position.count;
+        }
+      });
+    });
+    return total;
+  }
+
+  /* Grid of 0.5 m cells over the parcel, with the terrain margin around it */
+  function cellGrid(grid) {
+    var cols = Math.round((grid.cols - 1) / CELL);
+    var rows = Math.round((grid.rows - 1) / CELL);
+    return {
+      x0: grid.x0, y0: grid.y0, cols: cols, rows: rows,
+      index: function (x, y) {
+        var c = Math.floor((x - grid.x0) / CELL), r = Math.floor((y - grid.y0) / CELL);
+        return c >= 0 && r >= 0 && c < cols && r < rows ? r * cols + c : -1;
+      }
+    };
+  }
+
+  function median(values) {
+    if (!values.length) return NaN;
+    values.sort(function (a, b) { return a - b; });
+    return values[Math.floor(values.length / 2)];
+  }
+
+  /* Connected groups of set cells (4-neighbours) */
+  function groups(mask, cols, rows, value, visit) {
+    var seen = new Uint8Array(mask.length);
+    for (var s = 0; s < mask.length; s++) {
+      if (mask[s] !== value || seen[s]) continue;
+      var stack = [s], group = [], border = false;
+      seen[s] = 1;
+      while (stack.length) {
+        var q = stack.pop();
+        group.push(q);
+        var qc = q % cols, qr = (q - qc) / cols;
+        if (qc === 0 || qr === 0 || qc === cols - 1 || qr === rows - 1) border = true;
+        if (qc + 1 < cols && mask[q + 1] === value && !seen[q + 1]) { seen[q + 1] = 1; stack.push(q + 1); }
+        if (qc > 0 && mask[q - 1] === value && !seen[q - 1]) { seen[q - 1] = 1; stack.push(q - 1); }
+        if (qr + 1 < rows && mask[q + cols] === value && !seen[q + cols]) { seen[q + cols] = 1; stack.push(q + cols); }
+        if (qr > 0 && mask[q - cols] === value && !seen[q - cols]) { seen[q - cols] = 1; stack.push(q - cols); }
+      }
+      visit(group, border);
+    }
+  }
+
+  /*
+    Finds the building cells of a parcel from the points loaded now.
+    Also measures the ground around: density (for the fill) and colour.
+  */
   function detectBuildings(parcel, grid, shift) {
-    var box = parcel.bbox;
-    var cols = Math.ceil((box[2] - box[0]) / CELL) + 1;
-    var rows = Math.ceil((box[3] - box[1]) / CELL) + 1;
-    var high = new Uint16Array(cols * rows);
-    var highGreen = new Uint16Array(cols * rows);
+    var cells = cellGrid(grid);
+    var n = cells.cols * cells.rows;
+
+    var high = new Uint16Array(n);       /* points above ROOF_MIN */
+    var highGreen = new Uint16Array(n);
+    var hMin = new Float32Array(n).fill(Infinity);
+    var hMax = new Float32Array(n).fill(-Infinity);
+    var heights = new Array(n);          /* non-green heights, for the roof level */
+    var groundCount = new Uint16Array(n);
+    var greenGround = new Uint16Array(n);  /* grass that stays visible */
+    var groundRGB = new Float32Array(n * 3);
+    var inside = new Uint8Array(n);
     var groundDiffs = [];
-    var points = [];
+    var samples = [];
+    var support = 0;
+
+    /* A cell counts when any part of it lies in the parcel (the points are clipped exactly later) */
+    for (var k = 0; k < n; k++) {
+      var kc = k % cells.cols, kr = (k - kc) / cells.cols;
+      var cx0 = cells.x0 + kc * CELL, cy0 = cells.y0 + kr * CELL;
+      inside[k] = (
+        insideParcel(parcel, cx0 + CELL / 2, cy0 + CELL / 2) ||
+        insideParcel(parcel, cx0, cy0) || insideParcel(parcel, cx0 + CELL, cy0) ||
+        insideParcel(parcel, cx0, cy0 + CELL) || insideParcel(parcel, cx0 + CELL, cy0 + CELL)
+      ) ? 1 : 0;
+    }
+
+    var x1 = cells.x0 + cells.cols * CELL, y1 = cells.y0 + cells.rows * CELL;
 
     forEachLoadedPoint(function (x, y, z, r, g, b) {
       var sx = x - shift[0], sy = y - shift[1];
-
-      if (!insideParcel(parcel, sx, sy)) {
-        return;
-      }
+      if (sx < cells.x0 || sy < cells.y0 || sx >= x1 || sy >= y1) return;
 
       var ground = terrainAt(grid, sx, sy);
-      if (!isFinite(ground)) {
-        return;
-      }
+      if (!isFinite(ground)) return;
+
+      var cell = cells.index(sx, sy);
+      if (cell < 0) return;
 
       var h = z - ground;
-      if (Math.abs(h) < 2 && groundDiffs.length < 20000) {
-        groundDiffs.push(h);
+      if (inside[cell]) {
+        support++;
+        if (Math.abs(h) < 2 && groundDiffs.length < 30000) {
+          groundDiffs.push(h);
+        }
       }
-      points.push(sx, sy, h, isGreen(r, g, b) ? 1 : 0);
+      samples.push(cell, h, r, g, b);
     });
 
     /* The scan and the terrain model differ a little in height */
     groundDiffs.sort(function (a, b) { return a - b; });
     var dz = groundDiffs.length ? groundDiffs[Math.floor(groundDiffs.length * 0.3)] : 0;
 
-    for (var i = 0; i < points.length; i += 4) {
-      if (points[i + 2] - dz > 2.5) {
-        var cell = Math.floor((points[i + 1] - box[1]) / CELL) * cols + Math.floor((points[i] - box[0]) / CELL);
-        high[cell]++;
-        if (points[i + 3]) {
-          highGreen[cell]++;
+    for (var i = 0; i < samples.length; i += 5) {
+      var c = samples[i], hh = samples[i + 1] - dz;
+      var green = isGreen(samples[i + 2], samples[i + 3], samples[i + 4]);
+
+      if (Math.abs(hh) < 0.5) {
+        groundCount[c]++;
+        if (green) greenGround[c]++;
+        groundRGB[c * 3] += samples[i + 2];
+        groundRGB[c * 3 + 1] += samples[i + 3];
+        groundRGB[c * 3 + 2] += samples[i + 4];
+      }
+
+      if (inside[c] && hh > ROOF_MIN) {
+        high[c]++;
+        if (green) {
+          highGreen[c]++;
+        } else {
+          (heights[c] || (heights[c] = [])).push(hh);
         }
+        if (hh < hMin[c]) hMin[c] = hh;
+        if (hh > hMax[c]) hMax[c] = hh;
       }
     }
 
-    var mask = new Uint8Array(cols * rows);
-    for (var k = 0; k < mask.length; k++) {
-      mask[k] = high[k] >= 2 && highGreen[k] / high[k] < 0.4 ? 1 : 0;
-    }
+    /* Roof cells: decided on the 3 x 3 neighbourhood (1.5 m), so sparse cells count too */
+    var cols = cells.cols, rows = cells.rows;
+    var mask = new Uint8Array(n);
+    var roof = new Float32Array(n).fill(NaN);
 
-    /* Drop small spots (a chimney of a neighbour, noise): fewer than 4 cells */
-    var seen = new Uint8Array(mask.length);
-    for (var s = 0; s < mask.length; s++) {
-      if (!mask[s] || seen[s]) continue;
-      var stack = [s], group = [];
-      seen[s] = 1;
-      while (stack.length) {
-        var q = stack.pop();
-        group.push(q);
-        var qc = q % cols, qr = (q - qc) / cols;
-        [[1, 0], [-1, 0], [0, 1], [0, -1]].forEach(function (d) {
-          var nc = qc + d[0], nr = qr + d[1];
-          if (nc < 0 || nr < 0 || nc >= cols || nr >= rows) return;
-          var n = nr * cols + nc;
-          if (mask[n] && !seen[n]) {
-            seen[n] = 1;
-            stack.push(n);
-          }
-        });
-      }
-      if (group.length < 4) {
-        group.forEach(function (cell) { mask[cell] = 0; });
-      }
-    }
+    for (var m = 0; m < n; m++) {
+      if (!inside[m] || !high[m]) continue;
 
-    /* One cell more around it, for walls and eaves */
-    var grown = mask.slice();
-    for (var m = 0; m < mask.length; m++) {
-      if (!mask[m]) continue;
       var mc = m % cols, mr = (m - mc) / cols;
+      var count = 0, greenCount = 0, lo = Infinity, hi = -Infinity;
+
       for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
-          var gc = mc + dx, gr = mr + dy;
-          if (gc >= 0 && gr >= 0 && gc < cols && gr < rows) {
-            grown[gr * cols + gc] = 1;
+          var nc = mc + dx, nr = mr + dy;
+          if (nc < 0 || nr < 0 || nc >= cols || nr >= rows) continue;
+          var q = nr * cols + nc;
+          count += high[q];
+          greenCount += highGreen[q];
+        }
+      }
+
+      lo = hMin[m]; hi = hMax[m];
+      var notGreen = count ? 1 - greenCount / count : 0;
+      /* A roof is smooth within half a metre; a tree crown is not */
+      var smooth = high[m] < 3 || hi - lo < 1.2;
+      var level = median((heights[m] || []).slice());
+
+      var isRoof = count >= 3 && (
+        (notGreen >= 0.75 && (smooth || level > ROOF_SURE)) ||
+        (notGreen >= 0.55 && smooth && level > ROOF_SURE)
+      );
+
+      if (isRoof && isFinite(level)) {
+        mask[m] = 1;
+        roof[m] = level;
+      }
+    }
+
+    /* Drop small spots (a chimney of a neighbour, a car, noise): under 3 m² */
+    groups(mask, cols, rows, 1, function (group) {
+      if (group.length * CELL * CELL < 3) {
+        group.forEach(function (cell) { mask[cell] = 0; roof[cell] = NaN; });
+      }
+    });
+
+    /* Close small gaps inside a roof (skylights, dark spots): under 6 m² */
+    groups(mask, cols, rows, 0, function (group, border) {
+      if (!border && group.length * CELL * CELL < 6) {
+        group.forEach(function (cell) { if (inside[cell]) mask[cell] = 1; });
+      }
+    });
+
+    /* Grow by 1 m for walls and eaves */
+    var grown = mask.slice();
+    for (var t = 0; t < n; t++) {
+      if (mask[t] !== 1) continue;
+      var tc = t % cols, tr = (t - tc) / cols;
+      for (var gy = -GROW_CELLS; gy <= GROW_CELLS; gy++) {
+        for (var gx = -GROW_CELLS; gx <= GROW_CELLS; gx++) {
+          var oc = tc + gx, or = tr + gy;
+          if (oc >= 0 && or >= 0 && oc < cols && or < rows && inside[or * cols + oc]) {
+            grown[or * cols + oc] = 1;
           }
         }
       }
     }
 
-    var count = 0;
-    for (var t = 0; t < grown.length; t++) count += grown[t];
+    /* Ground around the building: density and colour for the fill */
+    var groundPoints = 0, groundCells = 0;
+    for (var u = 0; u < n; u++) {
+      if (!grown[u] && groundCount[u]) {
+        groundPoints += groundCount[u];
+        groundCells++;
+      }
+    }
 
-    return { mask: grown, cols: cols, rows: rows, dz: dz, cells: count, grid: grid };
+    var area = 0;
+    for (var v = 0; v < n; v++) area += grown[v];
+
+    return {
+      cells: cells,
+      mask: grown,
+      roof: roof,
+      dz: dz,
+      grid: grid,
+      area: area * CELL * CELL,
+      support: support,
+      /* points per m² on open ground around */
+      density: groundCells ? groundPoints / (groundCells * CELL * CELL) : 0,
+      groundCount: groundCount,
+      greenGround: greenGround,
+      groundRGB: groundRGB
+    };
   }
 
-  function inBuildingCell(parcel, info, sx, sy) {
-    var box = parcel.bbox;
-    var c = Math.floor((sx - box[0]) / CELL), r = Math.floor((sy - box[1]) / CELL);
-    return c >= 0 && r >= 0 && c < info.cols && r < info.rows && info.mask[r * info.cols + c] === 1;
+  function cellOf(info, sx, sy) {
+    var cell = info.cells.index(sx, sy);
+    return cell >= 0 && info.mask[cell] === 1 ? cell : -1;
   }
 
-  /* Pasture-green surface on the terrain where the building stood */
+  /* Average colour of the open ground around a cell (searches outwards up to 6 m) */
+  function groundColourNear(info, cell) {
+    var cols = info.cells.cols, rows = info.cells.rows;
+    var cc = cell % cols, cr = (cell - cc) / cols;
+    var r = 0, g = 0, b = 0, weight = 0, found = 0;
+
+    for (var radius = 1; radius <= 16 && found < 40; radius++) {
+      for (var dy = -radius; dy <= radius; dy++) {
+        for (var dx = -radius; dx <= radius; dx++) {
+          if (Math.max(Math.abs(dx), Math.abs(dy)) !== radius) continue;
+          var nc = cc + dx, nr = cr + dy;
+          if (nc < 0 || nr < 0 || nc >= cols || nr >= rows) continue;
+          var q = nr * cols + nc;
+          var count = info.groundCount[q];
+          if (!count || info.mask[q]) continue;
+          var w = 1 / radius;
+          r += info.groundRGB[q * 3] / count * w;
+          g += info.groundRGB[q * 3 + 1] / count * w;
+          b += info.groundRGB[q * 3 + 2] / count * w;
+          weight += w;
+          found++;
+        }
+      }
+    }
+
+    return weight ? [r / weight, g / weight, b / weight] : [95, 110, 80];
+  }
+
+  function luminance(c) {
+    return 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+  }
+
+  /* Points on the terrain where the building stood */
   function buildFill(parcel, info, shift) {
     var classes = threeClasses();
-    if (!classes) {
+    if (!classes || !info.area) {
       return null;
     }
 
-    var box = parcel.bbox;
-    var step = 0.5;
-    var positions = [];
-    var colors = [];
-    var seed = 1;
+    /* As dense as the ground around (within sensible limits) */
+    var density = Math.min(400, Math.max(4, info.density || 16));
+    density = Math.min(density, MAX_FILL_POINTS / Math.max(1, info.area));
+    var spacing = 1 / Math.sqrt(density);
 
+    var seed = 7;
     function noise() {
       seed = (seed * 16807) % 2147483647;
       return seed / 2147483647;
     }
 
-    function vertex(sx, sy) {
-      var z = terrainAt(info.grid, sx, sy) + info.dz + 0.05;
-      positions.push(sx + shift[0], sy + shift[1], z);
-      var n = noise();
-      /* Meadow greens with some variation */
-      colors.push(0.30 + n * 0.10, 0.45 + n * 0.12, 0.20 + n * 0.06);
+    var positions = [];
+    var colours = [];
+    var cellColour = new Map();
+    var shadeLum = FILL_SHADES.map(function (shade) { return luminance(shade); });
+    var cells = info.cells;
+    var x1 = cells.x0 + cells.cols * CELL, y1 = cells.y0 + cells.rows * CELL;
+
+    /*
+      Brightness: half from the ground nearby, half from all open ground
+      around, so the shadow of the removed building does not print onto
+      the fill
+    */
+    var sum = [0, 0, 0], total = 0;
+    for (var q = 0; q < info.groundCount.length; q++) {
+      if (info.mask[q] || !info.groundCount[q]) continue;
+      sum[0] += info.groundRGB[q * 3]; sum[1] += info.groundRGB[q * 3 + 1]; sum[2] += info.groundRGB[q * 3 + 2];
+      total += info.groundCount[q];
     }
+    var overallLum = total ? luminance([sum[0] / total, sum[1] / total, sum[2] / total]) : 110;
 
-    for (var y = box[1]; y < box[3]; y += step) {
-      for (var x = box[0]; x < box[2]; x += step) {
-        var cx = x + step / 2, cy = y + step / 2;
-        if (!inBuildingCell(parcel, info, cx, cy) || !insideParcel(parcel, cx, cy)) continue;
-        if (!isFinite(terrainAt(info.grid, x, y)) || !isFinite(terrainAt(info.grid, x + step, y + step))) continue;
+    for (var y = cells.y0; y < y1; y += spacing) {
+      for (var x = cells.x0; x < x1; x += spacing) {
+        var px = x + (noise() - 0.5) * spacing * 0.8;
+        var py = y + (noise() - 0.5) * spacing * 0.8;
+        var cell = cellOf(info, px, py);
+        if (cell < 0 || !insideParcel(parcel, px, py)) continue;
 
-        vertex(x, y); vertex(x + step, y); vertex(x + step, y + step);
-        vertex(x, y); vertex(x + step, y + step); vertex(x, y + step);
+        var ground = terrainAt(info.grid, px, py);
+        if (!isFinite(ground)) continue;
+
+        /* Where grass stays visible (it is green), add only what is missing */
+        var kept = info.greenGround[cell] / (density * CELL * CELL);
+        if (kept > 0 && noise() < kept) continue;
+
+        var around = cellColour.get(cell);
+        if (!around) {
+          around = groundColourNear(info, cell);
+          cellColour.set(cell, around);
+        }
+
+        /* Grey, grey-green or green, after how green the ground nearby is */
+        var greenness = (around[1] - Math.max(around[0], around[2])) / Math.max(around[1], 1);
+        var dither = (noise() - 0.5) * 0.06;
+        var shade = greenness + dither < 0.04 ? 0 : greenness + dither < 0.12 ? 1 : 2;
+
+        /* Brightness of the ground nearby, with a little variation */
+        var lum = Math.min(0.62, Math.max(0.2, (luminance(around) + overallLum) / 2 / 255));
+        var k = lum / shadeLum[shade] * (0.92 + noise() * 0.16);
+
+        positions.push(px + shift[0], py + shift[1], ground + info.dz + (noise() - 0.5) * 0.04);
+        colours.push(
+          Math.min(1, FILL_SHADES[shade][0] * k),
+          Math.min(1, FILL_SHADES[shade][1] * k),
+          Math.min(1, FILL_SHADES[shade][2] * k)
+        );
       }
     }
 
@@ -1980,62 +2203,148 @@
 
     var geometry = new classes.Geometry();
     geometry.setAttribute("position", new classes.Attribute(new Float32Array(positions), 3));
-    geometry.setAttribute("color", new classes.Attribute(new Float32Array(colors), 3));
+    geometry.setAttribute("fillColor", new classes.Attribute(new Float32Array(colours), 3));
     geometry.computeBoundingSphere();
 
-    var material = new classes.Material({ vertexColors: true, side: 2 });
-    var mesh = new classes.Mesh(geometry, material);
-    mesh.name = "parcel_fill_" + parcelId(parcel);
-    mesh.frustumCulled = false;
+    var material = new classes.RawMaterial({
+      uniforms: {
+        uSpacing: { value: spacing },
+        uSize: { value: 1 },
+        uFixed: { value: 0 },
+        uMin: { value: 2 },
+        uMax: { value: 50 },
+        uScreenHeight: { value: 800 },
+        uCircle: { value: 0 }
+      },
+      vertexShader: [
+        "precision highp float;",
+        "attribute vec3 position;",
+        "attribute vec3 fillColor;",
+        "uniform mat4 modelViewMatrix;",
+        "uniform mat4 projectionMatrix;",
+        "uniform float uSpacing, uSize, uFixed, uMin, uMax, uScreenHeight;",
+        "varying vec3 vColor;",
+        "void main() {",
+        "  vec4 mv = modelViewMatrix * vec4(position, 1.0);",
+        "  gl_Position = projectionMatrix * mv;",
+        "  float scale = projectionMatrix[1][1] * uScreenHeight * 0.5;",
+        "  float proj = projectionMatrix[3][3] > 0.5 ? scale : scale / max(0.001, -mv.z);",
+        "  float size = uFixed > 0.0 ? uFixed : uSize * uSpacing * proj;",
+        "  gl_PointSize = clamp(size, uMin, uMax);",
+        "  vColor = fillColor;",
+        "}"
+      ].join("\n"),
+      fragmentShader: [
+        "precision highp float;",
+        "uniform float uCircle;",
+        "varying vec3 vColor;",
+        "void main() {",
+        "  if (uCircle > 0.5 && length(gl_PointCoord - 0.5) > 0.5) discard;",
+        "  gl_FragColor = vec4(vColor, 1.0);",
+        "}"
+      ].join("\n")
+    });
 
-    return mesh;
+    var points = new classes.Points(geometry, material);
+    points.name = "parcel_fill_" + parcelId(parcel);
+    points.frustumCulled = false;
+    points.userData.fillPoints = positions.length / 3;
+
+    return points;
+  }
+
+  /* Same point size rules as the scan (Potree: fixed, attenuated or adaptive) */
+  function updateFillSize(fill) {
+    var uniforms = fill.material.uniforms;
+    var cloud = null;
+    state.loadedClouds.forEach(function (c) { if (!cloud && c.visible !== false) cloud = c; });
+    var material = cloud && cloud.material;
+
+    uniforms.uScreenHeight.value = viewer.renderer.domElement.height || 800;
+
+    if (!material) return;
+
+    var types = window.Potree && Potree.PointSizeType;
+    /* Potree's adaptive size is about twice the point spacing at size 1 (checked on the scans) */
+    var size = Number(material.size) || 1;
+    uniforms.uSize.value = size * 2;
+    uniforms.uFixed.value = types && material.pointSizeType === types.FIXED ? size : 0;
+    uniforms.uMin.value = Number(material.minSize) || 2;
+    uniforms.uMax.value = Number(material.maxSize) || 50;
+    uniforms.uCircle.value = window.Potree && Potree.PointShape && material.shape !== Potree.PointShape.SQUARE ? 1 : 0;
   }
 
   function removeFill(info) {
-    if (info && info.mesh) {
-      viewer.scene.scene.remove(info.mesh);
-      info.mesh.geometry.dispose();
-      info.mesh.material.dispose();
-      info.mesh = null;
+    if (info && info.fill) {
+      viewer.scene.scene.remove(info.fill);
+      info.fill.geometry.dispose();
+      info.fill.material.dispose();
+      info.fill = null;
     }
+  }
+
+  /* Runs the detection on the points loaded now and replaces the fill */
+  var detectVersion = 0;
+
+  function applyDetection(parcel, grid, shift, previous) {
+    var id = parcelId(parcel);
+    var info = detectBuildings(parcel, grid, shift);
+
+    /* With fewer points (zoomed out) keep the better outline, but adapt the density */
+    if (previous && !previous.failed && previous.support > info.support * 1.1) {
+      info.mask = previous.mask;
+      info.roof = previous.roof;
+      info.area = previous.area;
+      info.support = previous.support;
+    }
+
+    /* No open ground measured right now: keep the density from before */
+    if (previous && !previous.failed && !info.density && previous.density) {
+      info.density = previous.density;
+    }
+
+    removeFill(previous);
+
+    info.base = id + "|" + shift.join(",");
+    info.key = info.base + "#" + (++detectVersion);
+    info.shift = shift;
+    info.fill = buildFill(parcel, info, shift);
+    info.loadedTotal = loadedPointTotal();
+
+    if (info.fill && buildingParcels.has(id) && active) {
+      updateFillSize(info.fill);
+      viewer.scene.scene.add(info.fill);
+    }
+
+    buildingInfo.set(id, info);
+    return info;
   }
 
   /* Detects the buildings of a parcel (once per shift) and adds the fill */
   function prepareBuildings(parcel) {
     var id = parcelId(parcel);
     var shift = getShift();
-    var key = id + "|" + shift.join(",");
+    var base = id + "|" + shift.join(",");
 
     var known = buildingInfo.get(id);
-    if (known && known.key === key) {
+    if (known && known.base === base) {
       return Promise.resolve(known);
     }
 
-    if (buildingLoading.has(key)) {
-      return buildingLoading.get(key);
+    if (buildingLoading.has(base)) {
+      return buildingLoading.get(base);
     }
 
     status("Finding buildings on parcel " + parcel.number + "…");
 
     var promise = loadTerrain(parcel).then(function (grid) {
-      removeFill(buildingInfo.get(id));
-
-      var info = detectBuildings(parcel, grid, shift);
-      info.key = key;
-      info.shift = shift;
-      info.mesh = buildFill(parcel, info, shift);
-
-      if (info.mesh && buildingParcels.has(id) && active) {
-        viewer.scene.scene.add(info.mesh);
-      }
-
-      buildingInfo.set(id, info);
-      buildingLoading.delete(key);
-      buildingKey = "";
+      var info = applyDetection(parcel, grid, shift, null);
+      removeFill(known);
+      buildingLoading.delete(base);
 
       status(
-        info.cells
-          ? "Parcel " + parcel.number + ": buildings removed (" + info.cells + " m²)"
+        info.area
+          ? "Parcel " + parcel.number + ": buildings removed (" + Math.round(info.area) + " m²)"
           : "Parcel " + parcel.number + ": no building found. Zoom in closer and try again"
       );
 
@@ -2043,14 +2352,43 @@
     }).catch(function (error) {
       console.error("Parcel Analysis (buildings):", error);
       /* Remember the failure, so it is not retried on every frame */
-      buildingInfo.set(id, { key: key, failed: true, mask: new Uint8Array(0), cols: 0, rows: 0, cells: 0 });
-      buildingLoading.delete(key);
+      buildingInfo.set(id, { base: base, key: base + "#failed", failed: true, area: 0 });
+      buildingLoading.delete(base);
       status("Could not find the buildings of parcel " + parcel.number, "error");
       throw error;
     });
 
-    buildingLoading.set(key, promise);
+    buildingLoading.set(base, promise);
     return promise;
+  }
+
+  /*
+    Zooming loads more points (or drops them). Once loading has settled and
+    the amount changed by a quarter, detect again: a sharper outline and a
+    fill as dense as the points around it.
+  */
+  function redetectWhenLoaded(ready) {
+    if (!ready.length) return;
+
+    var now = performance.now();
+    var total = loadedPointTotal();
+
+    if (!total) return;
+
+    if (Math.abs(total - loadWatch.total) > loadWatch.total * 0.02) {
+      loadWatch.total = total;
+      loadWatch.since = now;
+      return;
+    }
+
+    if (now - loadWatch.since < 800) return;
+
+    ready.forEach(function (entry) {
+      var before = entry.info.loadedTotal || 1;
+      if (Math.abs(total - before) / before > 0.25) {
+        applyDetection(entry.parcel, entry.info.grid, entry.info.shift, entry.info);
+      }
+    });
   }
 
   function ensureHiddenClass() {
@@ -2098,7 +2436,7 @@
 
       if (!parcel) return;
 
-      if (!info || info.key !== id + "|" + shift.join(",")) {
+      if (!info || info.base !== id + "|" + shift.join(",")) {
         prepareBuildings(parcel).catch(function () {});
         return;
       }
@@ -2108,13 +2446,21 @@
       }
     });
 
-    /* Fill surfaces: shown only for parcels that are removed right now */
+    if (active) {
+      redetectWhenLoaded(ready);
+      ready = ready.map(function (entry) {
+        return { parcel: entry.parcel, info: buildingInfo.get(parcelId(entry.parcel)) };
+      });
+    }
+
+    /* Fill points: shown only for parcels that are removed right now */
     buildingInfo.forEach(function (info, id) {
-      if (!info.mesh) return;
+      if (!info.fill) return;
       var show = active && buildingParcels.has(id);
-      var shown = info.mesh.parent === viewer.scene.scene;
-      if (show && !shown) viewer.scene.scene.add(info.mesh);
-      if (!show && shown) viewer.scene.scene.remove(info.mesh);
+      var shown = info.fill.parent === viewer.scene.scene;
+      if (show) updateFillSize(info.fill);
+      if (show && !shown) viewer.scene.scene.add(info.fill);
+      if (!show && shown) viewer.scene.scene.remove(info.fill);
     });
 
     var key = active
@@ -2160,27 +2506,31 @@
         /* No bounding-box shortcut here: depending on the format, node
            boxes are stored relative to the node or in world coordinates.
            The cell test below rejects points outside a parcel quickly. */
-        var relevant = ready;
-
         for (var i = 0; i < position.count; i++) {
           var sx = p[i * 3] + m[12] - shift[0];
           var sy = p[i * 3 + 1] + m[13] - shift[1];
           var z = p[i * 3 + 2] + m[14];
 
-          for (var e = 0; e < relevant.length; e++) {
-            var entry = relevant[e];
-            if (!inBuildingCell(entry.parcel, entry.info, sx, sy) || !insideParcel(entry.parcel, sx, sy)) {
+          for (var e = 0; e < ready.length; e++) {
+            var entry = ready[e];
+            var cell = cellOf(entry.info, sx, sy);
+            if (cell < 0 || !insideParcel(entry.parcel, sx, sy)) {
               continue;
             }
 
-            var ground = terrainAt(entry.info.grid, sx, sy) + entry.info.dz;
+            var h = z - (terrainAt(entry.info.grid, sx, sy) + entry.info.dz);
             var green = c ? isGreen(c[i * cs], c[i * cs + 1], c[i * cs + 2]) : false;
+            var roofLevel = entry.info.roof[cell];
 
             /*
               In a building cell everything that is not vegetation goes,
-              including the foot of the walls: the meadow surface replaces it
+              including the ground and the foot of the walls (the fill
+              replaces them). Green points on the roof itself (moss, green
+              tiles) go too; a tree above the roof or a bush stays.
             */
-            if (z - ground > -1 && !green) {
+            var onRoof = isFinite(roofLevel) && Math.abs(h - roofLevel) < 0.8;
+
+            if (h > -1 && (!green || onRoof)) {
               indices.push(i);
               original.push(classification.array[i]);
               classification.array[i] = HIDDEN_CLASS;
@@ -2200,6 +2550,7 @@
       });
     });
   }
+
 
 
   /* ------------------------------------------------------------------------ */
