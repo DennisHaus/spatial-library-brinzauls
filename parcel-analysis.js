@@ -48,6 +48,26 @@
   var settings = null;
 
   var active = false;
+
+  /* Panel options, remembered per site in this browser */
+  var OPTIONS_KEY = "parcelOptions:" + window.location.pathname;
+  var options = (function () {
+    var stored = {};
+    try {
+      stored = JSON.parse(window.localStorage.getItem(OPTIONS_KEY) || "{}") || {};
+    } catch (error) {
+      stored = {};
+    }
+    return { outlines: stored.outlines !== false, keep: stored.keep === true };
+  })();
+
+  function saveOptions() {
+    try {
+      window.localStorage.setItem(OPTIONS_KEY, JSON.stringify(options));
+    } catch (error) {
+      /* not stored: the option lasts until reload */
+    }
+  }
   var loading = null;
 
   var parcels = [];          /* { numbers, label, egrid, polygons, outline, record, bbox } */
@@ -113,7 +133,8 @@
     "  border-radius: 0; color: #dddddd; background: #111111; font: inherit; font-size: 10px;",
     "  letter-spacing: 0.06em; text-transform: uppercase; cursor: pointer; }",
     ".parcel-tooltip .pt-hide:hover, .parcel-panel button:hover { color: #ffffff; border-color: #aaaaaa; }",
-    ".parcel-tooltip .pt-hide[aria-pressed='true'], .parcel-panel .pp-align[aria-pressed='true'] {",
+    ".parcel-tooltip .pt-hide[aria-pressed='true'], .parcel-panel .pp-align[aria-pressed='true'],",
+    ".parcel-panel .pp-keep[aria-pressed='true'] {",
     "  color: #000000; background: #ffd666; border-color: #ffd666; }",
     ".parcel-overlay .parcel-hidden { stroke: rgba(255, 214, 102, 0.9); stroke-width: 1.6; stroke-dasharray: 5 4; }",
     ".parcel-overlay .parcel-corner { fill: none; stroke: #ffffff; stroke-width: 2;",
@@ -127,6 +148,8 @@
     ".parcel-panel .pp-shift { margin: 3px 0 7px; color: #ffffff; font-variant-numeric: tabular-nums; }",
     ".parcel-panel .pp-row { display: flex; gap: 5px; flex-wrap: wrap; }",
     ".parcel-panel .pp-hint { margin: 7px 0 0; color: #bbbbbb; }",
+    ".parcel-panel .pp-options { margin-top: 7px; }",
+    ".parcel-panel .pp-outlines[aria-pressed='false'] { color: #8d8d8d; }",
     ".parcel-panel .pp-hint[hidden], .parcel-panel .pp-hidden[hidden] { display: none; }",
     ".parcel-panel .pp-hidden { margin-top: 7px; color: #bbbbbb; }"
   ].join("\n");
@@ -1596,13 +1619,18 @@
   }
 
   /* Runs every frame while Parcel Analysis is on */
+  /* Hidden parcels and removed buildings show while the analysis is on, or when kept */
+  function editsShown() {
+    return active || (options.keep && (hiddenParcels.size > 0 || buildingParcels.size > 0));
+  }
+
   function syncClipping() {
     if (!window.viewer || !viewer.scene || !window.Potree) {
       return;
     }
 
     var section = window.state && state.sectionVolume;
-    var want = active && hiddenParcels.size > 0 && !section;
+    var want = editsShown() && hiddenParcels.size > 0 && !section;
     var shift = getShift();
 
     if (!want) {
@@ -2399,12 +2427,16 @@
   }
 
   /*
-    Trees and bushes for "Plant trees": crowns as point shells like the
-    photogrammetric trees in the scan, coloured with real crown colours
-    sampled nearby. Positions, sizes and shapes come from a random sequence
-    seeded with the parcel, so the same parcel always gets the same trees.
+    Conifers for "Plant trees" (spruce and fir, as around Brienz/Brinzauls):
+    narrow cones with branch tiers, lower branches close to the ground and
+    a short trunk below. Points sit on and just inside the crown surface,
+    like the photogrammetric trees in the scan. Colours come from the
+    darker crowns sampled nearby (dark blue-green); without enough samples
+    a fixed spruce palette is used. Positions, sizes and shapes come from a
+    random sequence seeded with the parcel, so a parcel always gets the
+    same trees.
   */
-  var TREE_PALETTE = [[62, 82, 40], [74, 96, 48], [52, 70, 36], [88, 108, 58], [45, 60, 32]];
+  var CONIFER_PALETTE = [[38, 58, 40], [30, 48, 34], [46, 66, 46], [26, 40, 30], [52, 72, 50], [34, 54, 44]];
 
   function plantTrees(parcel, info, shift, field, spacing, positions, colours) {
     var seed = 1;
@@ -2423,114 +2455,145 @@
     }
     if (!spots.length) return 0;
 
-    var palette = [];
+    /* The darker 40 % of the crown colours nearby: conifers, not broadleaf trees */
+    var samples = [];
     for (var v = 0; v + 2 < info.vegColours.length; v += 3) {
-      palette.push([info.vegColours[v], info.vegColours[v + 1], info.vegColours[v + 2]]);
+      samples.push([info.vegColours[v], info.vegColours[v + 1], info.vegColours[v + 2]]);
     }
-    if (palette.length < 30) palette = TREE_PALETTE;
+    samples.sort(function (a, b) { return luminance(a) - luminance(b); });
+    var palette = samples.slice(0, Math.floor(samples.length * 0.4)).filter(function (colour) {
+      return colour[1] >= colour[0];   /* greenish */
+    });
+    if (palette.length < 30) palette = CONIFER_PALETTE;
 
     function groundAt(x, y) {
       return terrainAt(info.grid, x, y) + info.dz + groundOffsetAt(info, field, x, y);
     }
 
-    function crownColour(t) {
-      var base = palette[Math.floor(random() * palette.length)];
-      /* Lit from above: the top is brighter, the underside darker */
-      var k = (0.7 + 0.45 * t) * (0.9 + random() * 0.2);
-      return [
-        Math.min(1, base[0] / 255 * k),
-        Math.min(1, base[1] / 255 * k),
-        Math.min(1, base[2] / 255 * k)
-      ];
-    }
-
     var added = 0;
-
     function push(x, y, z, colour) {
       positions.push(x + shift[0], y + shift[1], z);
       colours.push(colour[0], colour[1], colour[2]);
       added++;
     }
 
-    /* Crown: points on the outer shell of an ellipsoid, slightly rough */
-    function crown(cx, cy, base, radius, tall) {
-      var cz = base + tall;
-      var area = 2.6 * Math.PI * radius * Math.max(radius, tall);
-      var count = Math.min(25000, Math.round(area / (spacing * spacing)));
-      for (var i = 0; i < count; i++) {
-        var u = random() * 2 - 1;
-        var phi = random() * Math.PI * 2;
-        var s = Math.sqrt(1 - u * u);
-        /* Fewer points underneath, as in the scan */
-        if (u < -0.3 && random() < 0.7) continue;
-        var rough = 1 + (random() - 0.5) * 0.25;
-        var x = cx + s * Math.cos(phi) * radius * rough;
-        var y = cy + s * Math.sin(phi) * radius * rough;
-        var z = cz + u * tall * rough;
-        push(x, y, z, crownColour((u + 1) / 2));
-      }
+    function needleColour(light) {
+      var base = palette[Math.floor(random() * palette.length)];
+      var k = light * (0.88 + random() * 0.24);
+      /* A touch of blue-green, as spruce and fir needles */
+      return [
+        Math.min(1, base[0] / 255 * k * 0.92),
+        Math.min(1, base[1] / 255 * k),
+        Math.min(1, base[2] / 255 * k * 1.05)
+      ];
     }
 
-    function trunk(cx, cy, ground, height, radius) {
-      var steps = Math.max(2, Math.round(height / (spacing * 0.8)));
-      for (var i = 0; i < steps; i++) {
-        for (var a = 0; a < 3; a++) {
+    /*
+      One conifer: height, crown base radius, height where the branches
+      start, distance between branch tiers. Tiers flare out and droop a
+      little at their lower edge, which gives the layered silhouette.
+    */
+    function conifer(x, y, ground, height, radius, crownStart, tier) {
+      var crownHeight = height - crownStart;
+
+      /* Trunk, visible below the lowest branches and a little into the crown */
+      var trunkTop = crownStart + crownHeight * 0.25;
+      var trunkRadius = Math.max(0.12, radius * 0.07);
+      var steps = Math.max(2, Math.round(trunkTop / (spacing * 0.7)));
+      for (var s = 0; s < steps; s++) {
+        for (var a = 0; a < 4; a++) {
           var phi = random() * Math.PI * 2;
-          var shade = 0.8 + random() * 0.3;
+          var shade = 0.75 + random() * 0.3;
           push(
-            cx + Math.cos(phi) * radius, cy + Math.sin(phi) * radius,
-            ground + (i + random()) / steps * height,
-            [0.29 * shade, 0.25 * shade, 0.2 * shade]
+            x + Math.cos(phi) * trunkRadius, y + Math.sin(phi) * trunkRadius,
+            ground + (s + random()) / steps * trunkTop,
+            [0.27 * shade, 0.22 * shade, 0.18 * shade]
           );
         }
       }
+
+      /* Crown surface: lateral area of the cone, at the scan's point density */
+      var slant = Math.hypot(radius, crownHeight);
+      var area = Math.PI * radius * slant;
+      var count = Math.min(40000, Math.round(area / (spacing * spacing) * 1.3));
+
+      for (var i = 0; i < count; i++) {
+        /* Height along the crown, more points low down where the cone is wider */
+        var t = 1 - Math.sqrt(random());
+        var z = crownStart + t * crownHeight;
+
+        /* Slightly concave cone; tiers flare out towards their lower edge */
+        var r = radius * Math.pow(1 - t, 0.95);
+        var phase = (z / tier) % 1;
+        r *= 0.72 + 0.28 * (1 - phase);
+        /* Some points inside the crown, most on the surface */
+        var depth = random() < 0.25 ? 0.45 + random() * 0.45 : 0.92 + random() * 0.12;
+        var angle = random() * Math.PI * 2;
+        var rr = r * depth;
+        /* Branch tips droop */
+        var droop = (1 - phase) * tier * 0.35 * depth;
+
+        var light = (0.62 + 0.38 * t) * (depth < 0.9 ? 0.7 : 1) * (0.85 + 0.15 * (1 - phase));
+        push(x + Math.cos(angle) * rr, y + Math.sin(angle) * rr, ground + z - droop, needleColour(light));
+      }
+
+      /* Pointed leader at the top */
+      for (var k = 0; k < 6; k++) {
+        push(x, y, ground + height - k * spacing * 0.5, needleColour(1.05));
+      }
     }
 
-    /* Trees: about one per 45 m², at least 4.5 m apart, up to 14 */
+    /* Trees: about one per 40 m², up to 16, crowns not overlapping much */
     var area = spots.length * CELL * CELL;
-    var wanted = Math.max(1, Math.min(14, Math.round(area / 45)));
+    var wanted = Math.max(1, Math.min(16, Math.round(area / 40)));
     var trees = [];
 
-    for (var attempt = 0; attempt < 400 && trees.length < wanted; attempt++) {
+    for (var attempt = 0; attempt < 600 && trees.length < wanted; attempt++) {
       var cell = spots[Math.floor(random() * spots.length)];
       var col = cell % cells.cols, row = (cell - col) / cells.cols;
-      var x = cells.x0 + (col + random()) * CELL;
-      var y = cells.y0 + (row + random()) * CELL;
-      if (buildingCell(info, parcel, x, y) < 0) continue;
+      var tx = cells.x0 + (col + random()) * CELL;
+      var ty = cells.y0 + (row + random()) * CELL;
+      if (buildingCell(info, parcel, tx, ty) < 0) continue;
 
-      var far = trees.every(function (tree) { return Math.hypot(tree.x - x, tree.y - y) > 4.5; });
-      if (!far) continue;
+      var height = 10 + random() * 14;                    /* 10 to 24 m */
+      var radius = height * (0.15 + random() * 0.06);     /* slender: 1.5 to 5 m */
 
-      trees.push({ x: x, y: y });
+      var fits = trees.every(function (tree) {
+        return Math.hypot(tree.x - tx, tree.y - ty) > (tree.radius + radius) * 0.85;
+      });
+      if (!fits) continue;
+
+      trees.push({ x: tx, y: ty, height: height, radius: radius });
     }
 
     trees.forEach(function (tree) {
       var ground = groundAt(tree.x, tree.y);
       if (!isFinite(ground)) return;
-
-      var height = 6 + random() * 7;                /* 6 to 13 m */
-      var radius = 1.6 + random() * 1.8;            /* crown 3 to 7 m wide */
-      var tall = Math.min(height * 0.42, radius * (1.05 + random() * 0.5));
-      var crownBase = height - tall * 2;
-
-      trunk(tree.x, tree.y, ground, Math.max(1.2, crownBase + tall * 0.6), 0.12 + random() * 0.1);
-      crown(tree.x, tree.y, ground + Math.max(1.2, crownBase), radius, tall);
+      var crownStart = tree.height * (0.08 + random() * 0.17);   /* branches from 1 to 5 m */
+      var tier = 0.55 + random() * 0.35;
+      conifer(tree.x, tree.y, ground, tree.height, tree.radius, crownStart, tier);
     });
 
-    /* Bushes between the trees */
-    var bushes = Math.round(wanted * 1.5);
-    for (var b = 0, tries = 0; b < bushes && tries < 300; tries++) {
-      var bc = spots[Math.floor(random() * spots.length)];
-      var bcol = bc % cells.cols, brow = (bc - bcol) / cells.cols;
-      var bx = cells.x0 + (bcol + random()) * CELL;
-      var by = cells.y0 + (brow + random()) * CELL;
-      if (buildingCell(info, parcel, bx, by) < 0) continue;
-      if (trees.some(function (tree) { return Math.hypot(tree.x - bx, tree.y - by) < 2; })) continue;
+    /* Young firs between the trees */
+    var young = Math.round(wanted * 1.2);
+    for (var b = 0, tries = 0; b < young && tries < 400; tries++) {
+      var yc = spots[Math.floor(random() * spots.length)];
+      var ycol = yc % cells.cols, yrow = (yc - ycol) / cells.cols;
+      var yx = cells.x0 + (ycol + random()) * CELL;
+      var yy = cells.y0 + (yrow + random()) * CELL;
+      if (buildingCell(info, parcel, yx, yy) < 0) continue;
 
-      var bg = groundAt(bx, by);
-      if (!isFinite(bg)) continue;
-      var br = 0.6 + random() * 0.7;
-      crown(bx, by, bg, br, br * (0.6 + random() * 0.3));
+      var yh = 1.5 + random() * 3;
+      var yr = yh * (0.25 + random() * 0.1);
+      var free = trees.every(function (tree) {
+        return Math.hypot(tree.x - yx, tree.y - yy) > tree.radius * 0.9 + yr;
+      });
+      if (!free) continue;
+
+      var yg = groundAt(yx, yy);
+      if (!isFinite(yg)) continue;
+      conifer(yx, yy, yg, yh, yr, yh * 0.05, 0.35 + random() * 0.15);
+      trees.push({ x: yx, y: yy, height: yh, radius: yr });
       b++;
     }
 
@@ -2637,7 +2700,10 @@
         uMin: { value: 2 },
         uMax: { value: 50 },
         uScreenHeight: { value: 800 },
-        uCircle: { value: 0 }
+        uCircle: { value: 0 },
+        /* The section box of the viewer (same test as Potree's clip boxes) */
+        uClipOn: { value: 0 },
+        uClipInverse: { value: viewer.scene.getActiveCamera().matrixWorld.clone() }
       },
       vertexShader: [
         "precision highp float;",
@@ -2645,8 +2711,10 @@
         "attribute vec3 fillColor;",
         "uniform mat4 modelViewMatrix;",
         "uniform mat4 projectionMatrix;",
-        "uniform float uSpacing, uSize, uFixed, uMin, uMax, uScreenHeight;",
+        "uniform float uSpacing, uSize, uFixed, uMin, uMax, uScreenHeight, uClipOn;",
+        "uniform mat4 uClipInverse;",
         "varying vec3 vColor;",
+        "varying float vClipped;",
         "void main() {",
         "  vec4 mv = modelViewMatrix * vec4(position, 1.0);",
         "  gl_Position = projectionMatrix * mv;",
@@ -2655,13 +2723,17 @@
         "  float size = uFixed > 0.0 ? uFixed : uSize * uSpacing * proj;",
         "  gl_PointSize = clamp(size, uMin, uMax);",
         "  vColor = fillColor;",
+        "  vec3 local = (uClipInverse * vec4(position, 1.0)).xyz;",
+        "  vClipped = uClipOn > 0.5 && any(greaterThan(abs(local), vec3(0.5))) ? 1.0 : 0.0;",
         "}"
       ].join("\n"),
       fragmentShader: [
         "precision highp float;",
         "uniform float uCircle;",
         "varying vec3 vColor;",
+        "varying float vClipped;",
         "void main() {",
+        "  if (vClipped > 0.5) discard;",
         "  if (uCircle > 0.5 && length(gl_PointCoord - 0.5) > 0.5) discard;",
         "  gl_FragColor = vec4(vColor, 1.0);",
         "}"
@@ -2697,6 +2769,22 @@
     uniforms.uMin.value = Number(material.minSize) || 2;
     uniforms.uMax.value = Number(material.maxSize) || 50;
     uniforms.uCircle.value = window.Potree && Potree.PointShape && material.shape !== Potree.PointShape.SQUARE ? 1 : 0;
+
+    /* Follow the section: show only what lies inside the section box */
+    var section = window.state && state.sectionVolume;
+    if (section && section.matrixWorld) {
+      section.updateMatrixWorld && section.updateMatrixWorld(true);
+      var inverse = uniforms.uClipInverse.value;
+      inverse.copy(section.matrixWorld);
+      if (typeof inverse.invert === "function") {
+        inverse.invert();
+      } else {
+        inverse.getInverse(section.matrixWorld);
+      }
+      uniforms.uClipOn.value = 1;
+    } else {
+      uniforms.uClipOn.value = 0;
+    }
   }
 
   function removeFill(info) {
@@ -2738,7 +2826,7 @@
     info.fill = buildFill(parcel, info, shift, greenParcels.has(id));
     info.loadedTotal = loadedPointTotal();
 
-    if (info.fill && buildingParcels.has(id) && active) {
+    if (info.fill && buildingParcels.has(id) && editsShown()) {
       updateFillSize(info.fill);
       viewer.scene.scene.add(info.fill);
     }
@@ -2874,7 +2962,7 @@
       }
     });
 
-    if (active) {
+    if (editsShown()) {
       redetectWhenLoaded(ready);
       ready = ready.map(function (entry) {
         return { parcel: entry.parcel, info: buildingInfo.get(parcelId(entry.parcel)) };
@@ -2896,14 +2984,14 @@
         }
       }
 
-      var show = active && buildingParcels.has(id);
+      var show = editsShown() && buildingParcels.has(id);
       var shown = info.fill.parent === viewer.scene.scene;
       if (show) updateFillSize(info.fill);
       if (show && !shown) viewer.scene.scene.add(info.fill);
       if (!show && shown) viewer.scene.scene.remove(info.fill);
     });
 
-    var key = active
+    var key = editsShown()
       ? ready.map(function (entry) { return entry.info.key; }).sort().join(";")
       : "";
 
@@ -3036,13 +3124,16 @@
     var visible = "";
     var hidden = "";
 
-    parcels.forEach(function (parcel) {
-      if (hiddenParcels.has(parcelId(parcel)) || buildingParcels.has(parcelId(parcel))) {
-        hidden += outlinePath(parcel, shift);
-      } else {
-        visible += outlinePath(parcel, shift);
-      }
-    });
+    /* Outlines can be switched off; the outline under the mouse still shows */
+    if (options.outlines) {
+      parcels.forEach(function (parcel) {
+        if (hiddenParcels.has(parcelId(parcel)) || buildingParcels.has(parcelId(parcel))) {
+          hidden += outlinePath(parcel, shift);
+        } else {
+          visible += outlinePath(parcel, shift);
+        }
+      });
+    }
 
     pathAll.setAttribute("d", visible);
     pathHidden.setAttribute("d", hidden);
@@ -3121,6 +3212,11 @@
       "Shift x " + (shift[0] >= 0 ? "+" : "") + shift[0].toFixed(2) +
       " m · y " + (shift[1] >= 0 ? "+" : "") + shift[1].toFixed(2) + " m";
 
+    var outlinesButton = panel.querySelector(".pp-outlines");
+    outlinesButton.setAttribute("aria-pressed", String(options.outlines));
+    outlinesButton.textContent = options.outlines ? "Outlines on" : "Outlines off";
+    panel.querySelector(".pp-keep").setAttribute("aria-pressed", String(options.keep));
+
     var alignButton = panel.querySelector(".pp-align");
     alignButton.textContent = aligning ? "Done" : "Align";
     alignButton.setAttribute("aria-pressed", String(aligning));
@@ -3154,6 +3250,10 @@
         '<button type="button" class="pp-copy">Copy settings</button>' +
       "</div>" +
       '<p class="pp-hint" hidden></p>' +
+      '<div class="pp-row pp-options">' +
+        '<button type="button" class="pp-outlines" title="Show or hide the parcel outlines">Outlines</button>' +
+        '<button type="button" class="pp-keep" title="Keep hidden parcels, removed buildings and trees after closing Parcel Analysis">Keep after closing</button>' +
+      "</div>" +
       '<div class="pp-hidden" hidden>' +
         '<span class="pp-hidden-list"></span> ' +
         '<button type="button" class="pp-show-all">Show all</button>' +
@@ -3177,6 +3277,21 @@
     });
 
     panel.querySelector(".pp-show-all").addEventListener("click", showAllParcels);
+
+    panel.querySelector(".pp-outlines").addEventListener("click", function () {
+      options.outlines = !options.outlines;
+      saveOptions();
+      updatePanel();
+    });
+
+    panel.querySelector(".pp-keep").addEventListener("click", function () {
+      options.keep = !options.keep;
+      saveOptions();
+      updatePanel();
+      status(options.keep
+        ? "Changes stay visible after closing Parcel Analysis"
+        : "Changes are shown only while Parcel Analysis is open");
+    });
 
     ["pointerdown", "wheel", "keydown"].forEach(function (type) {
       panel.addEventListener(type, function (event) {
@@ -3256,6 +3371,28 @@
     });
   }
 
+  /*
+    While Parcel Analysis is closed but its changes are kept, only the
+    hiding and the fill points keep running (no outlines, no windows).
+  */
+  var keptFrame = 0;
+
+  function keptLoop() {
+    keptFrame = 0;
+    if (active || !editsShown()) {
+      return;
+    }
+    syncClipping();
+    syncBuildings();
+    keptFrame = window.requestAnimationFrame(keptLoop);
+  }
+
+  function startKeptLoop() {
+    if (!keptFrame) {
+      keptFrame = window.requestAnimationFrame(keptLoop);
+    }
+  }
+
   function setActive(value) {
     active = Boolean(value) && isAllowed();
 
@@ -3279,11 +3416,16 @@
       unpin();
       window.cancelAnimationFrame(frame);
       frame = 0;
-      /* Hidden parcels come back while the analysis is off */
+      /* Hidden parcels come back while the analysis is off, unless kept */
       syncClipping();
       syncBuildings();
       updatePanel();
-      status("Parcel Analysis off");
+      if (editsShown()) {
+        startKeptLoop();
+        status("Parcel Analysis off · changes kept (open it again and use Show all to undo)");
+      } else {
+        status("Parcel Analysis off");
+      }
       return;
     }
 
