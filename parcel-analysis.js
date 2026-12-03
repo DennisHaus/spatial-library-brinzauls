@@ -994,7 +994,7 @@
       '<div class="pt-actions">' +
         '<button type="button" class="pt-hide" data-mode="parcel">Hide parcel</button>' +
         '<button type="button" class="pt-hide" data-mode="buildings">Remove buildings</button>' +
-        '<button type="button" class="pt-hide" data-mode="trees">Plant trees</button>' +
+        '<button type="button" class="pt-hide" data-mode="trees">Forest</button>' +
       "</div>";
 
     var group = null;
@@ -1053,7 +1053,7 @@
       var labels = {
         parcel: ["Hide parcel", "Show parcel"],
         buildings: ["Remove buildings", "Show buildings"],
-        trees: ["Plant trees", "Show buildings"]
+        trees: ["Forest", "Remove forest"]
       }[control.dataset.mode];
       control.textContent = labels[on ? 1 : 0];
     });
@@ -2294,6 +2294,7 @@
     return {
       cells: cells,
       mask: grown,
+      inside: inside,
       outside: outside,
       roof: roof,
       dz: dz,
@@ -2427,19 +2428,20 @@
   }
 
   /*
-    Conifers for "Plant trees" (spruce and fir, as around Brienz/Brinzauls).
+    Conifers for "Forest" (spruce and fir, as around Brienz/Brinzauls).
     Two kinds, mixed at random:
       - branch whorls: tiers of drooping branches, each a loose sleeve of
         needle points,
       - needle tufts: the crown built from many small flat clumps of
         needles, cloudy like the photogrammetric trees in the scan.
-    No trunk: the lowest branches reach close to the ground. Colours come
-    from the darker crowns sampled nearby (dark blue-green); without enough
-    samples a fixed spruce palette is used. Trees are 3 to 13 m tall and
-    stand close together. Positions, sizes and shapes come from a random
+    No trunk: the lowest branches reach close to the ground. Colours are
+    the tree colours of the scan nearby (the darkest fifth and the
+    brightest few left out), so the forest matches the existing vegetation;
+    without enough samples a fixed palette is used. Trees are 5 to 18 m
+    tall and stand close together over the whole parcel. Positions, sizes and shapes come from a random
     sequence seeded with the parcel, so a parcel always gets the same trees.
   */
-  var CONIFER_PALETTE = [[38, 58, 40], [30, 48, 34], [46, 66, 46], [26, 40, 30], [52, 72, 50], [34, 54, 44]];
+  var CONIFER_PALETTE = [[62, 82, 40], [74, 96, 48], [88, 108, 58], [70, 92, 52], [56, 78, 44], [80, 100, 62]];
 
   function plantTrees(parcel, info, shift, field, spacing, positions, colours) {
     var seed = 1;
@@ -2455,22 +2457,25 @@
       return (random() + random() + random() - 1.5) * 1.15;
     }
 
+    /* The whole parcel is planted, plus building parts beyond its line */
     var cells = info.cells;
     var spots = [];
     for (var c = 0; c < info.mask.length; c++) {
-      if (info.mask[c]) spots.push(c);
+      if (info.inside[c] || info.mask[c]) spots.push(c);
     }
     if (!spots.length) return 0;
 
-    /* The darker 40 % of the crown colours nearby: conifers, not broadleaf trees */
+    function onParcel(x, y) {
+      return insideParcel(parcel, x, y) || buildingCell(info, parcel, x, y) >= 0;
+    }
+
+    /* Tree colours of the scan nearby, without the darkest fifth (shadow) and the brightest few */
     var samples = [];
     for (var v = 0; v + 2 < info.vegColours.length; v += 3) {
       samples.push([info.vegColours[v], info.vegColours[v + 1], info.vegColours[v + 2]]);
     }
     samples.sort(function (a, b) { return luminance(a) - luminance(b); });
-    var palette = samples.slice(0, Math.floor(samples.length * 0.4)).filter(function (colour) {
-      return colour[1] >= colour[0];   /* greenish */
-    });
+    var palette = samples.slice(Math.floor(samples.length * 0.2), Math.floor(samples.length * 0.95));
     if (palette.length < 30) palette = CONIFER_PALETTE;
 
     function groundAt(x, y) {
@@ -2480,19 +2485,18 @@
     var added = 0;
     function push(x, y, z, light) {
       var base = palette[Math.floor(random() * palette.length)];
-      var k = light * (0.85 + random() * 0.3);
+      var k = light * (0.88 + random() * 0.24);
       positions.push(x + shift[0], y + shift[1], z);
-      /* A touch of blue-green, as spruce and fir needles */
       colours.push(
-        Math.min(1, base[0] / 255 * k * 0.92),
+        Math.min(1, base[0] / 255 * k),
         Math.min(1, base[1] / 255 * k),
-        Math.min(1, base[2] / 255 * k * 1.05)
+        Math.min(1, base[2] / 255 * k)
       );
       added++;
     }
 
     /* Spacing of the needle points: as dense as the scan, but not finer than 12 cm */
-    var step = Math.max(0.12, spacing);
+    var step = Math.max(0.15, spacing);
 
     /* Branch whorls: every 35-60 cm a ring of 5-7 drooping branches */
     function whorlTree(x, y, ground, height) {
@@ -2517,7 +2521,7 @@
               x + Math.cos(angle) * s * length + gauss() * fuzz,
               y + Math.sin(angle) * s * length + gauss() * fuzz,
               ground + z + droop + gauss() * fuzz * 0.6,
-              0.65 + 0.35 * t + 0.15 * s
+              0.85 + 0.2 * t + 0.12 * s
             );
           }
         }
@@ -2548,7 +2552,7 @@
         var cz = z - 0.25 * r;
         var size = (0.25 + random() * 0.3) * (0.6 + 0.4 * (1 - t));
         var count = Math.max(4, Math.round(4 * Math.PI * size * size / (step * step) * 0.7));
-        var light = 0.6 + 0.4 * t + 0.25 * (reach > 0.01 ? r / reach : 1);
+        var light = 0.8 + 0.2 * t + 0.15 * (reach > 0.01 ? r / reach : 1);
 
         for (var i = 0; i < count; i++) {
           /* Random direction on a flattened sphere */
@@ -2562,21 +2566,21 @@
     }
 
     /*
-      Trees close together: about one per 15 m², up to 40. Heights 3 to
-      13 m, more small than tall ones; crowns may touch and overlap a little.
+      Trees close together: about one per 20 m², up to 70. Heights 5 to
+      18 m, more small than tall ones; crowns may touch and overlap a little.
     */
     var area = spots.length * CELL * CELL;
-    var wanted = Math.max(1, Math.min(40, Math.round(area / 15)));
+    var wanted = Math.max(1, Math.min(70, Math.round(area / 20)));
     var trees = [];
 
-    for (var attempt = 0; attempt < 1500 && trees.length < wanted; attempt++) {
+    for (var attempt = 0; attempt < 3000 && trees.length < wanted; attempt++) {
       var cell = spots[Math.floor(random() * spots.length)];
       var col = cell % cells.cols, row = (cell - col) / cells.cols;
       var tx = cells.x0 + (col + random()) * CELL;
       var ty = cells.y0 + (row + random()) * CELL;
-      if (buildingCell(info, parcel, tx, ty) < 0) continue;
+      if (!onParcel(tx, ty)) continue;
 
-      var height = 3 + Math.pow(random(), 1.3) * 10;
+      var height = 5 + Math.pow(random(), 1.3) * 13;
       var radius = height * 0.17;
       var fits = trees.every(function (tree) {
         return Math.hypot(tree.x - tx, tree.y - ty) > (tree.radius + radius) * 0.6;
@@ -2602,7 +2606,8 @@
   /* Points on the ground where the building stood (and trees, if asked) */
   function buildFill(parcel, info, shift, withTrees) {
     var classes = threeClasses();
-    if (!classes || !info.area) {
+    /* A forest is planted even on a parcel without a building */
+    if (!classes || (!info.area && !withTrees)) {
       return null;
     }
 
@@ -2823,6 +2828,7 @@
     info.key = info.base + "#" + (++detectVersion);
     info.shift = shift;
     info.fill = buildFill(parcel, info, shift, greenParcels.has(id));
+    info.fillTrees = greenParcels.has(id);
     info.loadedTotal = loadedPointTotal();
 
     if (info.fill && buildingParcels.has(id) && editsShown()) {
@@ -2856,12 +2862,17 @@
       removeFill(known);
       buildingLoading.delete(base);
 
-      status(
-        info.area
-          ? "Parcel " + parcel.number + ": buildings removed (" + Math.round(info.area) + " m²" +
-            (info.beyond >= 1 ? ", of which " + Math.round(info.beyond) + " m² beyond the parcel line" : "") + ")"
-          : "Parcel " + parcel.number + ": no building found. Zoom in closer and try again"
-      );
+      var removed = "buildings removed (" + Math.round(info.area) + " m²" +
+        (info.beyond >= 1 ? ", of which " + Math.round(info.beyond) + " m² beyond the parcel line" : "") + ")";
+      if (greenParcels.has(parcelId(parcel))) {
+        status("Parcel " + parcel.number + ": forest planted" + (info.area ? ", " + removed : ""));
+      } else {
+        status(
+          info.area
+            ? "Parcel " + parcel.number + ": " + removed
+            : "Parcel " + parcel.number + ": no building found. Zoom in closer and try again"
+        );
+      }
 
       return info;
     }).catch(function (error) {
@@ -2970,18 +2981,20 @@
 
     /* Fill points: shown only for parcels that are removed right now */
     buildingInfo.forEach(function (info, id) {
-      if (!info.fill) return;
+      if (info.failed) return;
 
-      /* Switched between "Remove buildings" and "Plant trees": rebuild the fill */
+      /* Switched between "Remove buildings" and "Forest": rebuild the fill */
       var wantTrees = greenParcels.has(id);
-      if (buildingParcels.has(id) && info.fill.userData.withTrees !== wantTrees) {
+      if (buildingParcels.has(id) && Boolean(info.fillTrees) !== wantTrees) {
         var parcel = parcels.find(function (p) { return parcelId(p) === id; });
         if (parcel) {
           removeFill(info);
           info.fill = buildFill(parcel, info, info.shift, wantTrees);
-          if (!info.fill) return;
+          info.fillTrees = wantTrees;
         }
       }
+
+      if (!info.fill) return;
 
       var show = editsShown() && buildingParcels.has(id);
       var shown = info.fill.parent === viewer.scene.scene;
@@ -3231,7 +3244,7 @@
     panel.querySelector(".pp-hidden-list").textContent = [
       hiddenNumbers.length ? "Hidden: " + hiddenNumbers.join(", ") : "",
       buildingNumbers.length ? "Without buildings: " + buildingNumbers.join(", ") : "",
-      treeNumbers.length ? "With trees: " + treeNumbers.join(", ") : ""
+      treeNumbers.length ? "Forest: " + treeNumbers.join(", ") : ""
     ].filter(Boolean).join(" · ");
   }
 
