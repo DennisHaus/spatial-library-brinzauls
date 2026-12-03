@@ -2566,28 +2566,43 @@
     }
 
     /*
-      Trees close together: about one per 20 m², up to 70. Heights 5 to
-      18 m, more small than tall ones; crowns may touch and overlap a little.
+      Trees close together, the same density on every parcel: about one per
+      20 m², placed until no more fit. Heights from 5 m up to 18 m on small
+      parcels and up to 25 m on large ones (from about 2000 m²), more small
+      than tall trees; crowns may touch and overlap a little.
     */
     var area = spots.length * CELL * CELL;
-    var wanted = Math.max(1, Math.min(70, Math.round(area / 20)));
+    var tallest = 18 + 7 * Math.min(1, Math.max(0, (area - 500) / 1500));
+    var wanted = Math.max(1, Math.round(area / 20));
+    var attempts = Math.max(3000, wanted * 60);
     var trees = [];
 
-    for (var attempt = 0; attempt < 3000 && trees.length < wanted; attempt++) {
+    for (var attempt = 0; attempt < attempts && trees.length < wanted; attempt++) {
       var cell = spots[Math.floor(random() * spots.length)];
       var col = cell % cells.cols, row = (cell - col) / cells.cols;
       var tx = cells.x0 + (col + random()) * CELL;
       var ty = cells.y0 + (row + random()) * CELL;
       if (!onParcel(tx, ty)) continue;
 
-      var height = 5 + Math.pow(random(), 1.3) * 13;
+      var height = 5 + Math.pow(random(), 1.3) * (tallest - 5);
       var radius = height * 0.17;
       var fits = trees.every(function (tree) {
-        return Math.hypot(tree.x - tx, tree.y - ty) > (tree.radius + radius) * 0.6;
+        return Math.hypot(tree.x - tx, tree.y - ty) > (tree.radius + radius) * 0.62;
       });
       if (!fits) continue;
 
       trees.push({ x: tx, y: ty, height: height, radius: radius });
+    }
+
+    /*
+      Point budget: about 1.5 million points for the whole forest. Large
+      forests get slightly coarser needles instead of fewer trees.
+    */
+    var estimate = 0;
+    trees.forEach(function (tree) { estimate += tree.height * tree.height * 42; });
+    estimate *= (0.15 / step) * (0.15 / step);
+    if (estimate > 1500000) {
+      step *= Math.sqrt(estimate / 1500000);
     }
 
     trees.forEach(function (tree) {
