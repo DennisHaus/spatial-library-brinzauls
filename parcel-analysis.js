@@ -929,7 +929,7 @@
     return parcel.egrid || parcel.number;
   }
 
-  /* "parcel", "buildings" or null for one sheet row */
+  /* "parcel", "buildings", "trees" or null for one sheet row */
   function recordMode(record) {
     var list = parcelsOfRecord(record);
 
@@ -942,7 +942,9 @@
     }
 
     if (list.every(function (parcel) { return buildingParcels.has(parcelId(parcel)); })) {
-      return "buildings";
+      return list.every(function (parcel) { return greenParcels.has(parcelId(parcel)); })
+        ? "trees"
+        : "buildings";
     }
 
     return null;
@@ -969,6 +971,7 @@
       '<div class="pt-actions">' +
         '<button type="button" class="pt-hide" data-mode="parcel">Hide parcel</button>' +
         '<button type="button" class="pt-hide" data-mode="buildings">Remove buildings</button>' +
+        '<button type="button" class="pt-hide" data-mode="trees">Plant trees</button>' +
       "</div>";
 
     var group = null;
@@ -1024,10 +1027,12 @@
     Array.prototype.forEach.call(tooltip.querySelectorAll(".pt-hide"), function (control) {
       var on = control.dataset.mode === mode;
       control.setAttribute("aria-pressed", String(on));
-      control.textContent =
-        control.dataset.mode === "parcel"
-          ? (on ? "Show parcel" : "Hide parcel")
-          : (on ? "Show buildings" : "Remove buildings");
+      var labels = {
+        parcel: ["Hide parcel", "Show parcel"],
+        buildings: ["Remove buildings", "Show buildings"],
+        trees: ["Plant trees", "Show buildings"]
+      }[control.dataset.mode];
+      control.textContent = labels[on ? 1 : 0];
     });
   }
 
@@ -1298,18 +1303,25 @@
   var clipKey = "";
   var weSetClipTask = false;
 
-  /* mode: "parcel" (all points), "buildings" (buildings only) or null */
+  /*
+    mode: "parcel" (all points), "buildings" (buildings only, ground fill),
+    "trees" (buildings only, ground fill and trees) or null
+  */
   function setRecordMode(record, mode) {
     parcelsOfRecord(record).forEach(function (parcel) {
       var id = parcelId(parcel);
 
       hiddenParcels.delete(id);
       buildingParcels.delete(id);
+      greenParcels.delete(id);
 
       if (mode === "parcel") {
         hiddenParcels.add(id);
-      } else if (mode === "buildings") {
+      } else if (mode === "buildings" || mode === "trees") {
         buildingParcels.add(id);
+        if (mode === "trees") {
+          greenParcels.add(id);
+        }
         prepareBuildings(parcel).catch(function () {});
       }
     });
@@ -1325,6 +1337,7 @@
   function showAllParcels() {
     hiddenParcels.clear();
     buildingParcels.clear();
+    greenParcels.clear();
     updateHideButton();
     updatePanel();
   }
@@ -1658,7 +1671,10 @@
   var ROOF_SURE = 3.0;         /* m above terrain: above this colour alone decides */
   var GROW_CELLS = 2;          /* 1 m around the roof for walls and eaves */
   var MAX_FILL_POINTS = 400000;
+  var EXTEND_OWN = 8;          /* m beyond the parcel line, along the roof of an own registered building */
+  var EXTEND_EAVES = 2;        /* m beyond the parcel line without own register entries (eaves) */
   var buildingParcels = new Set();
+  var greenParcels = new Set();      /* removed buildings replaced by trees */
   var buildingInfo = new Map();      /* parcel id -> { mask, roof, grid, dz, fill } */
   var buildingLoading = new Map();   /* key -> promise */
   var touchedGeometries = new Set();
@@ -1717,9 +1733,54 @@
     return three;
   }
 
+  /*
+    Registered buildings (federal register GWR) around the parcel: one
+    point per building, with the parcel number it stands on. Used to tell
+    this parcel's roofs from the neighbours' where they touch.
+  */
+  function loadBuildingRegister(parcel) {
+    var key = "parcelGwr:" + parcelId(parcel);
+    var cached = cacheGet(key);
+    if (cached) {
+      return Promise.resolve(cached);
+    }
+
+    var box = [
+      Math.floor(parcel.bbox[0] - 30 + settings.offsetE), Math.floor(parcel.bbox[1] - 30 + settings.offsetN),
+      Math.ceil(parcel.bbox[2] + 30 + settings.offsetE), Math.ceil(parcel.bbox[3] + 30 + settings.offsetN)
+    ].join(",");
+
+    var url =
+      GEO_API + "/ech/MapServer/identify?geometryType=esriGeometryEnvelope" +
+      "&geometry=" + box + "&mapExtent=" + box + "&imageDisplay=1000,1000,96&tolerance=0" +
+      "&layers=all:ch.bfs.gebaeude_wohnungs_register&sr=2056&returnGeometry=true" +
+      "&geometryFormat=geojson&limit=200&lang=de";
+
+    return fetch(url)
+      .then(function (response) { return response.ok ? response.json() : { results: [] }; })
+      .then(function (data) {
+        var points = (data.results || []).map(function (result) {
+          var p = result.properties || {};
+          var xy = result.geometry && result.geometry.coordinates;
+          if (!result.geometry || result.geometry.type !== "Point" || !xy) return null;
+          if (p.gstat === 1007 || p.gstat === 1005) return null;   /* demolished / not usable */
+          return {
+            x: xy[0] - settings.offsetE,
+            y: xy[1] - settings.offsetN,
+            own: (parcel.egrid && p.egrid === parcel.egrid) || String(p.lparz || "").trim() === String(parcel.number)
+          };
+        }).filter(Boolean);
+        cacheSet(key, points);
+        return points;
+      })
+      .catch(function () {
+        return [];   /* without the register only eaves are followed */
+      });
+  }
+
   /* Terrain heights on a 1 m grid around the parcel (Swiss grid, as in the survey) */
   function loadTerrain(parcel) {
-    var key = "parcelTerrain:" + parcelId(parcel);
+    var key = "parcelTerrain2:" + parcelId(parcel);
     var cached = cacheGet(key);
 
     if (cached) {
@@ -1727,7 +1788,7 @@
       return Promise.resolve(cached);
     }
 
-    var margin = 4;
+    var margin = 10;   /* room for roofs reaching over the parcel line */
     var x0 = Math.floor(parcel.bbox[0] - margin);
     var y0 = Math.floor(parcel.bbox[1] - margin);
     var cols = Math.ceil(parcel.bbox[2] + margin - x0) + 1;
@@ -1911,26 +1972,29 @@
     Finds the building cells of a parcel from the points loaded now.
     Also measures the ground around: density (for the fill) and colour.
   */
-  function detectBuildings(parcel, grid, shift) {
+  function detectBuildings(parcel, grid, shift, gwr) {
     var cells = cellGrid(grid);
     var n = cells.cols * cells.rows;
+    var cols = cells.cols, rows = cells.rows;
 
     var high = new Uint16Array(n);       /* points above ROOF_MIN */
     var highGreen = new Uint16Array(n);
     var hMin = new Float32Array(n).fill(Infinity);
     var hMax = new Float32Array(n).fill(-Infinity);
     var heights = new Array(n);          /* non-green heights, for the roof level */
+    var lows = new Array(n);             /* heights near the terrain, for the ground level */
     var groundCount = new Uint16Array(n);
     var greenGround = new Uint16Array(n);  /* grass that stays visible */
     var groundRGB = new Float32Array(n * 3);
     var inside = new Uint8Array(n);
     var groundDiffs = [];
     var samples = [];
+    var vegColours = [];
     var support = 0;
 
     /* A cell counts when any part of it lies in the parcel (the points are clipped exactly later) */
     for (var k = 0; k < n; k++) {
-      var kc = k % cells.cols, kr = (k - kc) / cells.cols;
+      var kc = k % cols, kr = (k - kc) / cols;
       var cx0 = cells.x0 + kc * CELL, cy0 = cells.y0 + kr * CELL;
       inside[k] = (
         insideParcel(parcel, cx0 + CELL / 2, cy0 + CELL / 2) ||
@@ -1939,7 +2003,7 @@
       ) ? 1 : 0;
     }
 
-    var x1 = cells.x0 + cells.cols * CELL, y1 = cells.y0 + cells.rows * CELL;
+    var x1 = cells.x0 + cols * CELL, y1 = cells.y0 + rows * CELL;
 
     forEachLoadedPoint(function (x, y, z, r, g, b) {
       var sx = x - shift[0], sy = y - shift[1];
@@ -1977,7 +2041,16 @@
         groundRGB[c * 3 + 2] += samples[i + 4];
       }
 
-      if (inside[c] && hh > ROOF_MIN) {
+      if (Math.abs(hh) < 1.2) {
+        (lows[c] || (lows[c] = [])).push(hh);
+      }
+
+      /* Colours of real tree crowns nearby, for planted trees */
+      if (green && hh > 2.5 && vegColours.length < 6000) {
+        vegColours.push(samples[i + 2], samples[i + 3], samples[i + 4]);
+      }
+
+      if (hh > ROOF_MIN) {
         high[c]++;
         if (green) {
           highGreen[c]++;
@@ -1989,16 +2062,29 @@
       }
     }
 
-    /* Roof cells: decided on the 3 x 3 neighbourhood (1.5 m), so sparse cells count too */
-    var cols = cells.cols, rows = cells.rows;
-    var mask = new Uint8Array(n);
+    /*
+      Ground level per cell, measured from the scan (lower quarter of the
+      points near the terrain, so grass and low bushes don't lift it).
+      The fill follows it, so it meets the surrounding ground without a step.
+    */
+    var groundH = new Float32Array(n).fill(NaN);
+    for (var gi = 0; gi < n; gi++) {
+      var list = lows[gi];
+      if (list && list.length >= 2) {
+        list.sort(function (a, b) { return a - b; });
+        groundH[gi] = list[Math.floor(list.length * 0.25)];
+      }
+    }
+
+    /* Roof candidates on the whole grid, decided on the 3 x 3 neighbourhood (1.5 m) */
+    var candidate = new Uint8Array(n);
     var roof = new Float32Array(n).fill(NaN);
 
     for (var m = 0; m < n; m++) {
-      if (!inside[m] || !high[m]) continue;
+      if (!high[m]) continue;
 
       var mc = m % cols, mr = (m - mc) / cols;
-      var count = 0, greenCount = 0, lo = Infinity, hi = -Infinity;
+      var count = 0, greenCount = 0;
 
       for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
@@ -2010,10 +2096,9 @@
         }
       }
 
-      lo = hMin[m]; hi = hMax[m];
       var notGreen = count ? 1 - greenCount / count : 0;
       /* A roof is smooth within half a metre; a tree crown is not */
-      var smooth = high[m] < 3 || hi - lo < 1.2;
+      var smooth = high[m] < 3 || hMax[m] - hMin[m] < 1.2;
       var level = median((heights[m] || []).slice());
 
       var isRoof = count >= 3 && (
@@ -2022,26 +2107,128 @@
       );
 
       if (isRoof && isFinite(level)) {
-        mask[m] = 1;
+        candidate[m] = 1;
         roof[m] = level;
       }
+    }
+
+    /* Roofs inside the parcel */
+    var mask = new Uint8Array(n);
+    for (var mi = 0; mi < n; mi++) {
+      if (candidate[mi] && inside[mi]) mask[mi] = 1;
     }
 
     /* Drop small spots (a chimney of a neighbour, a car, noise): under 3 m² */
     groups(mask, cols, rows, 1, function (group) {
       if (group.length * CELL * CELL < 3) {
-        group.forEach(function (cell) { mask[cell] = 0; roof[cell] = NaN; });
+        group.forEach(function (cell) { mask[cell] = 0; });
       }
     });
+
+    /*
+      Roofs that reach over the parcel line: follow the same roof surface
+      outwards (no height jump between neighbouring cells), but only as long
+      as the nearest registered building (GWR) stands on this parcel. That
+      stops at the party wall of a semi-detached house. Without own
+      register entries, only eaves up to 2 m are taken.
+    */
+    var outside = new Uint8Array(n);   /* cells outside the parcel that belong to the building */
+    var own = (gwr || []).filter(function (point) { return point.own; });
+    var foreign = (gwr || []).filter(function (point) { return !point.own; });
+    var reach = own.length ? EXTEND_OWN : EXTEND_EAVES;
+
+    /* Distance (in cells) from the parcel */
+    var distance = new Uint16Array(n).fill(65535);
+    var front = [];
+    for (var di = 0; di < n; di++) {
+      if (inside[di]) { distance[di] = 0; front.push(di); }
+    }
+    for (var head = 0; head < front.length; head++) {
+      var a = front[head], ac = a % cols, ar = (a - ac) / cols;
+      for (var ny = -1; ny <= 1; ny++) {
+        for (var nx = -1; nx <= 1; nx++) {
+          var bc = ac + nx, br = ar + ny;
+          if (bc < 0 || br < 0 || bc >= cols || br >= rows) continue;
+          var bq = br * cols + bc;
+          if (distance[bq] > distance[a] + 1) {
+            distance[bq] = distance[a] + 1;
+            front.push(bq);
+          }
+        }
+      }
+    }
+
+    function belongsHere(cell) {
+      var cc = cell % cols, cr = (cell - cc) / cols;
+      var x = cells.x0 + (cc + 0.5) * CELL, y = cells.y0 + (cr + 0.5) * CELL;
+      var best = Infinity, bestOwn = false;
+      (gwr || []).forEach(function (point) {
+        var d = Math.hypot(point.x - x, point.y - y);
+        if (d < best) { best = d; bestOwn = point.own; }
+      });
+      if (own.length) {
+        return bestOwn;
+      }
+      /* No own entry: never closer to a neighbour's building point than 5 m */
+      return !foreign.length || best > 5;
+    }
+
+    var queue = [];
+    for (var qi = 0; qi < n; qi++) {
+      if (mask[qi]) queue.push(qi);
+    }
+    for (var qh = 0; qh < queue.length; qh++) {
+      var from = queue[qh], fc = from % cols, fr = (from - fc) / cols;
+      for (var sy2 = -1; sy2 <= 1; sy2++) {
+        for (var sx2 = -1; sx2 <= 1; sx2++) {
+          var tc2 = fc + sx2, tr2 = fr + sy2;
+          if (tc2 < 0 || tr2 < 0 || tc2 >= cols || tr2 >= rows) continue;
+          var to = tr2 * cols + tc2;
+          if (mask[to] || inside[to] || !candidate[to]) continue;
+          if (distance[to] * CELL > reach) continue;
+          if (Math.abs(roof[to] - roof[from]) > 1.0) continue;
+          if (!belongsHere(to)) continue;
+          mask[to] = 1;
+          outside[to] = 1;
+          queue.push(to);
+        }
+      }
+    }
+
+    /*
+      Cells cut by the parcel line next to roof parts beyond it: the roof
+      continues there, so their points are not cut at the line
+    */
+    for (var ci = 0; ci < n; ci++) {
+      if (!mask[ci] || outside[ci]) continue;
+      var ic = ci % cols, ir = (ci - ic) / cols, touches = false;
+      for (var ey = -1; ey <= 1 && !touches; ey++) {
+        for (var ex = -1; ex <= 1 && !touches; ex++) {
+          var jc = ic + ex, jr = ir + ey;
+          if (jc < 0 || jr < 0 || jc >= cols || jr >= rows) continue;
+          var jq = jr * cols + jc;
+          touches = outside[jq] === 1 && !inside[jq];
+        }
+      }
+      if (touches) outside[ci] = 2;   /* 2: on the line, taken whole */
+    }
+    for (var cj = 0; cj < n; cj++) {
+      if (outside[cj] === 2) outside[cj] = 1;
+    }
 
     /* Close small gaps inside a roof (skylights, dark spots): under 6 m² */
     groups(mask, cols, rows, 0, function (group, border) {
       if (!border && group.length * CELL * CELL < 6) {
-        group.forEach(function (cell) { if (inside[cell]) mask[cell] = 1; });
+        group.forEach(function (cell) {
+          if (inside[cell] || distance[cell] * CELL <= reach) {
+            mask[cell] = 1;
+            if (!inside[cell]) outside[cell] = 1;
+          }
+        });
       }
     });
 
-    /* Grow by 1 m for walls and eaves */
+    /* Grow by 1 m for walls and eaves; beyond the parcel only around roof parts that are already there */
     var grown = mask.slice();
     for (var t = 0; t < n; t++) {
       if (mask[t] !== 1) continue;
@@ -2049,8 +2236,13 @@
       for (var gy = -GROW_CELLS; gy <= GROW_CELLS; gy++) {
         for (var gx = -GROW_CELLS; gx <= GROW_CELLS; gx++) {
           var oc = tc + gx, or = tr + gy;
-          if (oc >= 0 && or >= 0 && oc < cols && or < rows && inside[or * cols + oc]) {
-            grown[or * cols + oc] = 1;
+          if (oc < 0 || or < 0 || oc >= cols || or >= rows) continue;
+          var o = or * cols + oc;
+          if (inside[o]) {
+            grown[o] = 1;
+          } else if (outside[t] && (outside[o] || belongsHere(o))) {
+            grown[o] = 1;
+            outside[o] = 1;
           }
         }
       }
@@ -2065,23 +2257,108 @@
       }
     }
 
-    var area = 0;
-    for (var v = 0; v < n; v++) area += grown[v];
+    var area = 0, beyond = 0;
+    for (var v = 0; v < n; v++) {
+      area += grown[v];
+      if (grown[v] && outside[v]) beyond++;
+    }
 
     return {
       cells: cells,
       mask: grown,
+      outside: outside,
       roof: roof,
       dz: dz,
       grid: grid,
+      gwr: gwr,
       area: area * CELL * CELL,
+      beyond: beyond * CELL * CELL,
       support: support,
       /* points per m² on open ground around */
       density: groundCells ? groundPoints / (groundCells * CELL * CELL) : 0,
       groundCount: groundCount,
       greenGround: greenGround,
-      groundRGB: groundRGB
+      groundRGB: groundRGB,
+      groundH: groundH,
+      vegColours: vegColours
     };
+  }
+
+  /* Building cell of a point (or -1); inside the parcel the outline cuts exactly */
+  function buildingCell(info, parcel, sx, sy) {
+    var cell = info.cells.index(sx, sy);
+    if (cell < 0 || info.mask[cell] !== 1) {
+      return -1;
+    }
+    return info.outside[cell] || insideParcel(parcel, sx, sy) ? cell : -1;
+  }
+
+  /*
+    Ground level under the building, from the measured ground around:
+    each building cell takes the distance-weighted ground of the open cells
+    nearby; between cell centres it is interpolated, so the fill runs into
+    the surrounding scan without a step at the edge.
+  */
+  function groundField(info) {
+    var cols = info.cells.cols, rows = info.cells.rows, n = cols * rows;
+    var field = new Float32Array(n).fill(NaN);
+
+    /* Measured: open ground, and grass that stays visible inside the removed area */
+    var fixed = new Uint8Array(n);
+    for (var c = 0; c < n; c++) {
+      if (isFinite(info.groundH[c]) && (!info.mask[c] || info.greenGround[c] >= 2)) {
+        field[c] = info.groundH[c];
+        fixed[c] = 1;
+      }
+    }
+
+    for (var m = 0; m < n; m++) {
+      if (!info.mask[m] || fixed[m]) continue;
+      var mc = m % cols, mr = (m - mc) / cols;
+      var sum = 0, weight = 0, found = 0;
+
+      for (var radius = 1; radius <= 30 && found < 16; radius++) {
+        for (var dy = -radius; dy <= radius; dy++) {
+          for (var dx = -radius; dx <= radius; dx++) {
+            if (Math.max(Math.abs(dx), Math.abs(dy)) !== radius) continue;
+            var nc = mc + dx, nr = mr + dy;
+            if (nc < 0 || nr < 0 || nc >= cols || nr >= rows) continue;
+            var q = nr * cols + nc;
+            if (!fixed[q]) continue;
+            var w = 1 / (dx * dx + dy * dy);
+            sum += info.groundH[q] * w;
+            weight += w;
+            found++;
+          }
+        }
+      }
+
+      field[m] = weight ? sum / weight : 0;
+    }
+
+    return field;
+  }
+
+  function groundOffsetAt(info, field, x, y) {
+    var fx = (x - info.cells.x0) / CELL - 0.5, fy = (y - info.cells.y0) / CELL - 0.5;
+    var c0 = Math.floor(fx), r0 = Math.floor(fy);
+    var tx = fx - c0, ty = fy - r0;
+    var cols = info.cells.cols, rows = info.cells.rows;
+    var sum = 0, weight = 0;
+
+    for (var j = 0; j <= 1; j++) {
+      for (var i = 0; i <= 1; i++) {
+        var c = c0 + i, r = r0 + j;
+        if (c < 0 || r < 0 || c >= cols || r >= rows) continue;
+        var value = field[r * cols + c];
+        if (!isFinite(value)) continue;
+        var w = (i ? tx : 1 - tx) * (j ? ty : 1 - ty);
+        sum += value * w;
+        weight += w;
+      }
+    }
+
+    return weight > 1e-6 ? sum / weight : 0;
   }
 
   function cellOf(info, sx, sy) {
@@ -2121,8 +2398,147 @@
     return 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
   }
 
-  /* Points on the terrain where the building stood */
-  function buildFill(parcel, info, shift) {
+  /*
+    Trees and bushes for "Plant trees": crowns as point shells like the
+    photogrammetric trees in the scan, coloured with real crown colours
+    sampled nearby. Positions, sizes and shapes come from a random sequence
+    seeded with the parcel, so the same parcel always gets the same trees.
+  */
+  var TREE_PALETTE = [[62, 82, 40], [74, 96, 48], [52, 70, 36], [88, 108, 58], [45, 60, 32]];
+
+  function plantTrees(parcel, info, shift, field, spacing, positions, colours) {
+    var seed = 1;
+    String(parcelId(parcel)).split("").forEach(function (ch) {
+      seed = (seed * 31 + ch.charCodeAt(0)) % 2147483647;
+    });
+    function random() {
+      seed = (seed * 16807) % 2147483647;
+      return seed / 2147483647;
+    }
+
+    var cells = info.cells;
+    var spots = [];
+    for (var c = 0; c < info.mask.length; c++) {
+      if (info.mask[c]) spots.push(c);
+    }
+    if (!spots.length) return 0;
+
+    var palette = [];
+    for (var v = 0; v + 2 < info.vegColours.length; v += 3) {
+      palette.push([info.vegColours[v], info.vegColours[v + 1], info.vegColours[v + 2]]);
+    }
+    if (palette.length < 30) palette = TREE_PALETTE;
+
+    function groundAt(x, y) {
+      return terrainAt(info.grid, x, y) + info.dz + groundOffsetAt(info, field, x, y);
+    }
+
+    function crownColour(t) {
+      var base = palette[Math.floor(random() * palette.length)];
+      /* Lit from above: the top is brighter, the underside darker */
+      var k = (0.7 + 0.45 * t) * (0.9 + random() * 0.2);
+      return [
+        Math.min(1, base[0] / 255 * k),
+        Math.min(1, base[1] / 255 * k),
+        Math.min(1, base[2] / 255 * k)
+      ];
+    }
+
+    var added = 0;
+
+    function push(x, y, z, colour) {
+      positions.push(x + shift[0], y + shift[1], z);
+      colours.push(colour[0], colour[1], colour[2]);
+      added++;
+    }
+
+    /* Crown: points on the outer shell of an ellipsoid, slightly rough */
+    function crown(cx, cy, base, radius, tall) {
+      var cz = base + tall;
+      var area = 2.6 * Math.PI * radius * Math.max(radius, tall);
+      var count = Math.min(25000, Math.round(area / (spacing * spacing)));
+      for (var i = 0; i < count; i++) {
+        var u = random() * 2 - 1;
+        var phi = random() * Math.PI * 2;
+        var s = Math.sqrt(1 - u * u);
+        /* Fewer points underneath, as in the scan */
+        if (u < -0.3 && random() < 0.7) continue;
+        var rough = 1 + (random() - 0.5) * 0.25;
+        var x = cx + s * Math.cos(phi) * radius * rough;
+        var y = cy + s * Math.sin(phi) * radius * rough;
+        var z = cz + u * tall * rough;
+        push(x, y, z, crownColour((u + 1) / 2));
+      }
+    }
+
+    function trunk(cx, cy, ground, height, radius) {
+      var steps = Math.max(2, Math.round(height / (spacing * 0.8)));
+      for (var i = 0; i < steps; i++) {
+        for (var a = 0; a < 3; a++) {
+          var phi = random() * Math.PI * 2;
+          var shade = 0.8 + random() * 0.3;
+          push(
+            cx + Math.cos(phi) * radius, cy + Math.sin(phi) * radius,
+            ground + (i + random()) / steps * height,
+            [0.29 * shade, 0.25 * shade, 0.2 * shade]
+          );
+        }
+      }
+    }
+
+    /* Trees: about one per 45 m², at least 4.5 m apart, up to 14 */
+    var area = spots.length * CELL * CELL;
+    var wanted = Math.max(1, Math.min(14, Math.round(area / 45)));
+    var trees = [];
+
+    for (var attempt = 0; attempt < 400 && trees.length < wanted; attempt++) {
+      var cell = spots[Math.floor(random() * spots.length)];
+      var col = cell % cells.cols, row = (cell - col) / cells.cols;
+      var x = cells.x0 + (col + random()) * CELL;
+      var y = cells.y0 + (row + random()) * CELL;
+      if (buildingCell(info, parcel, x, y) < 0) continue;
+
+      var far = trees.every(function (tree) { return Math.hypot(tree.x - x, tree.y - y) > 4.5; });
+      if (!far) continue;
+
+      trees.push({ x: x, y: y });
+    }
+
+    trees.forEach(function (tree) {
+      var ground = groundAt(tree.x, tree.y);
+      if (!isFinite(ground)) return;
+
+      var height = 6 + random() * 7;                /* 6 to 13 m */
+      var radius = 1.6 + random() * 1.8;            /* crown 3 to 7 m wide */
+      var tall = Math.min(height * 0.42, radius * (1.05 + random() * 0.5));
+      var crownBase = height - tall * 2;
+
+      trunk(tree.x, tree.y, ground, Math.max(1.2, crownBase + tall * 0.6), 0.12 + random() * 0.1);
+      crown(tree.x, tree.y, ground + Math.max(1.2, crownBase), radius, tall);
+    });
+
+    /* Bushes between the trees */
+    var bushes = Math.round(wanted * 1.5);
+    for (var b = 0, tries = 0; b < bushes && tries < 300; tries++) {
+      var bc = spots[Math.floor(random() * spots.length)];
+      var bcol = bc % cells.cols, brow = (bc - bcol) / cells.cols;
+      var bx = cells.x0 + (bcol + random()) * CELL;
+      var by = cells.y0 + (brow + random()) * CELL;
+      if (buildingCell(info, parcel, bx, by) < 0) continue;
+      if (trees.some(function (tree) { return Math.hypot(tree.x - bx, tree.y - by) < 2; })) continue;
+
+      var bg = groundAt(bx, by);
+      if (!isFinite(bg)) continue;
+      var br = 0.6 + random() * 0.7;
+      crown(bx, by, bg, br, br * (0.6 + random() * 0.3));
+      b++;
+    }
+
+    return added;
+  }
+
+  /* Points on the ground where the building stood (and trees, if asked) */
+  function buildFill(parcel, info, shift, withTrees) {
     var classes = threeClasses();
     if (!classes || !info.area) {
       return null;
@@ -2145,6 +2561,7 @@
     var shadeLum = FILL_SHADES.map(function (shade) { return luminance(shade); });
     var cells = info.cells;
     var x1 = cells.x0 + cells.cols * CELL, y1 = cells.y0 + cells.rows * CELL;
+    var field = groundField(info);
 
     /*
       Brightness: half from the ground nearby, half from all open ground
@@ -2163,8 +2580,8 @@
       for (var x = cells.x0; x < x1; x += spacing) {
         var px = x + (noise() - 0.5) * spacing * 0.8;
         var py = y + (noise() - 0.5) * spacing * 0.8;
-        var cell = cellOf(info, px, py);
-        if (cell < 0 || !insideParcel(parcel, px, py)) continue;
+        var cell = buildingCell(info, parcel, px, py);
+        if (cell < 0) continue;
 
         var ground = terrainAt(info.grid, px, py);
         if (!isFinite(ground)) continue;
@@ -2181,6 +2598,8 @@
 
         /* Grey, grey-green or green, after how green the ground nearby is */
         var greenness = (around[1] - Math.max(around[0], around[2])) / Math.max(around[1], 1);
+        /* Under planted trees the ground is a meadow: one shade greener */
+        if (withTrees) greenness += 0.08;
         var dither = (noise() - 0.5) * 0.06;
         var shade = greenness + dither < 0.04 ? 0 : greenness + dither < 0.12 ? 1 : 2;
 
@@ -2188,7 +2607,8 @@
         var lum = Math.min(0.62, Math.max(0.2, (luminance(around) + overallLum) / 2 / 255));
         var k = lum / shadeLum[shade] * (0.92 + noise() * 0.16);
 
-        positions.push(px + shift[0], py + shift[1], ground + info.dz + (noise() - 0.5) * 0.04);
+        var level = ground + info.dz + groundOffsetAt(info, field, px, py);
+        positions.push(px + shift[0], py + shift[1], level + (noise() - 0.5) * 0.04);
         colours.push(
           Math.min(1, FILL_SHADES[shade][0] * k),
           Math.min(1, FILL_SHADES[shade][1] * k),
@@ -2196,6 +2616,9 @@
         );
       }
     }
+
+    var groundPoints = positions.length / 3;
+    var treePoints = withTrees ? plantTrees(parcel, info, shift, field, spacing, positions, colours) : 0;
 
     if (!positions.length) {
       return null;
@@ -2248,7 +2671,9 @@
     var points = new classes.Points(geometry, material);
     points.name = "parcel_fill_" + parcelId(parcel);
     points.frustumCulled = false;
-    points.userData.fillPoints = positions.length / 3;
+    points.userData.fillPoints = groundPoints;
+    points.userData.treePoints = treePoints;
+    points.userData.withTrees = Boolean(withTrees);
 
     return points;
   }
@@ -2286,15 +2711,17 @@
   /* Runs the detection on the points loaded now and replaces the fill */
   var detectVersion = 0;
 
-  function applyDetection(parcel, grid, shift, previous) {
+  function applyDetection(parcel, grid, shift, previous, gwr) {
     var id = parcelId(parcel);
-    var info = detectBuildings(parcel, grid, shift);
+    var info = detectBuildings(parcel, grid, shift, gwr);
 
     /* With fewer points (zoomed out) keep the better outline, but adapt the density */
     if (previous && !previous.failed && previous.support > info.support * 1.1) {
       info.mask = previous.mask;
+      info.outside = previous.outside;
       info.roof = previous.roof;
       info.area = previous.area;
+      info.beyond = previous.beyond;
       info.support = previous.support;
     }
 
@@ -2308,7 +2735,7 @@
     info.base = id + "|" + shift.join(",");
     info.key = info.base + "#" + (++detectVersion);
     info.shift = shift;
-    info.fill = buildFill(parcel, info, shift);
+    info.fill = buildFill(parcel, info, shift, greenParcels.has(id));
     info.loadedTotal = loadedPointTotal();
 
     if (info.fill && buildingParcels.has(id) && active) {
@@ -2337,14 +2764,15 @@
 
     status("Finding buildings on parcel " + parcel.number + "…");
 
-    var promise = loadTerrain(parcel).then(function (grid) {
-      var info = applyDetection(parcel, grid, shift, null);
+    var promise = Promise.all([loadTerrain(parcel), loadBuildingRegister(parcel)]).then(function (loaded) {
+      var info = applyDetection(parcel, loaded[0], shift, null, loaded[1]);
       removeFill(known);
       buildingLoading.delete(base);
 
       status(
         info.area
-          ? "Parcel " + parcel.number + ": buildings removed (" + Math.round(info.area) + " m²)"
+          ? "Parcel " + parcel.number + ": buildings removed (" + Math.round(info.area) + " m²" +
+            (info.beyond >= 1 ? ", of which " + Math.round(info.beyond) + " m² beyond the parcel line" : "") + ")"
           : "Parcel " + parcel.number + ": no building found. Zoom in closer and try again"
       );
 
@@ -2386,7 +2814,7 @@
     ready.forEach(function (entry) {
       var before = entry.info.loadedTotal || 1;
       if (Math.abs(total - before) / before > 0.25) {
-        applyDetection(entry.parcel, entry.info.grid, entry.info.shift, entry.info);
+        applyDetection(entry.parcel, entry.info.grid, entry.info.shift, entry.info, entry.info.gwr);
       }
     });
   }
@@ -2456,6 +2884,18 @@
     /* Fill points: shown only for parcels that are removed right now */
     buildingInfo.forEach(function (info, id) {
       if (!info.fill) return;
+
+      /* Switched between "Remove buildings" and "Plant trees": rebuild the fill */
+      var wantTrees = greenParcels.has(id);
+      if (buildingParcels.has(id) && info.fill.userData.withTrees !== wantTrees) {
+        var parcel = parcels.find(function (p) { return parcelId(p) === id; });
+        if (parcel) {
+          removeFill(info);
+          info.fill = buildFill(parcel, info, info.shift, wantTrees);
+          if (!info.fill) return;
+        }
+      }
+
       var show = active && buildingParcels.has(id);
       var shown = info.fill.parent === viewer.scene.scene;
       if (show) updateFillSize(info.fill);
@@ -2513,8 +2953,8 @@
 
           for (var e = 0; e < ready.length; e++) {
             var entry = ready[e];
-            var cell = cellOf(entry.info, sx, sy);
-            if (cell < 0 || !insideParcel(entry.parcel, sx, sy)) {
+            var cell = buildingCell(entry.info, entry.parcel, sx, sy);
+            if (cell < 0) {
               continue;
             }
 
@@ -2668,7 +3108,12 @@
       .filter(function (parcel) { return hiddenParcels.has(parcelId(parcel)); })
       .map(function (parcel) { return parcel.number; });
     var buildingNumbers = parcels
-      .filter(function (parcel) { return buildingParcels.has(parcelId(parcel)); })
+      .filter(function (parcel) {
+        return buildingParcels.has(parcelId(parcel)) && !greenParcels.has(parcelId(parcel));
+      })
+      .map(function (parcel) { return parcel.number; });
+    var treeNumbers = parcels
+      .filter(function (parcel) { return greenParcels.has(parcelId(parcel)); })
       .map(function (parcel) { return parcel.number; });
 
     panel.querySelector(".pp-scan").textContent = shortScanName(activeScan());
@@ -2687,10 +3132,11 @@
       : "Click a corner of a yellow outline, then the same corner in the model. Arrow keys: 10 cm, with Shift 1 m.";
 
     var hiddenRow = panel.querySelector(".pp-hidden");
-    hiddenRow.hidden = hiddenNumbers.length + buildingNumbers.length === 0;
+    hiddenRow.hidden = hiddenNumbers.length + buildingNumbers.length + treeNumbers.length === 0;
     panel.querySelector(".pp-hidden-list").textContent = [
       hiddenNumbers.length ? "Hidden: " + hiddenNumbers.join(", ") : "",
-      buildingNumbers.length ? "Without buildings: " + buildingNumbers.join(", ") : ""
+      buildingNumbers.length ? "Without buildings: " + buildingNumbers.join(", ") : "",
+      treeNumbers.length ? "With trees: " + treeNumbers.join(", ") : ""
     ].filter(Boolean).join(" · ");
   }
 
@@ -2927,6 +3373,9 @@
     setShift: setShift,
     hidden: function () {
       return Array.from(hiddenParcels);
+    },
+    withTrees: function () {
+      return Array.from(greenParcels);
     },
     withoutBuildings: function () {
       return Array.from(buildingParcels);
